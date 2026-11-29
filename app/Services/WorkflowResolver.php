@@ -95,12 +95,7 @@ class WorkflowResolver
         // retained for zones without a dedicated holder; tracked as a known
         // gap until every zone has a scoped holder).
         $active = ($delegations ?? Delegation::all())->first(function (Delegation $d) use ($employee, $approvalRoleId, $standing) {
-            return $d->active
-                && $d->approval_role_id === $approvalRoleId
-                && ($standing === null || $d->delegator_employee_id === $standing->id)
-                && Carbon::parse($d->start_date)->lte(Carbon::parse(now()->toDateString()))
-                && Carbon::parse($d->end_date)->gte(Carbon::parse(now()->toDateString()))
-                && $d->delegate_employee_id !== $employee->id; // never delegate back to the requester
+            return $this->delegationApplies($d, $employee, $approvalRoleId, $standing);
         });
 
         if ($active) {
@@ -127,7 +122,7 @@ class WorkflowResolver
         // Self-exclusion: requester holds the role themselves — try another holder
         if ($standing && $standing->id === $employee->id) {
             $other = $this->standingHolder($employee, $approvalRoleId, $resolutionType, exclude: $employee->id, scopeType: $scopeType);
-            $final = $this->standingHolder($employee, 'final_authority', $resolutionType, exclude: $employee->id, scopeType: $scopeType);
+            $final = $this->standingHolder($employee, 'final_authority', 'both', exclude: $employee->id, scopeType: $scopeType);
 
             return ['assignee' => $other ?? $final, 'via' => 'escalated'];
         }
@@ -137,10 +132,45 @@ class WorkflowResolver
     }
 
     /**
+     * Does this delegation currently route the given approval role for this
+     * requester? Only approved, active delegations inside their date window
+     * and organisation scope qualify.
+     */
+    protected function delegationApplies(Delegation $d, Employee $requester, string $approvalRoleId, ?Employee $standing = null): bool
+    {
+        if (! $d->active) {
+            return false;
+        }
+        if (($d->status ?? 'approved') !== 'approved') {
+            return false;
+        }
+        if ($d->approval_role_id !== $approvalRoleId && $d->role_id !== $approvalRoleId) {
+            return false;
+        }
+        if ($standing !== null && $d->delegator_employee_id !== $standing->id) {
+            return false;
+        }
+        if (! $d->coversDate(now()->toDateString())) {
+            return false;
+        }
+        if (! $d->coversEmployee($requester)) {
+            return false;
+        }
+        // Never delegate back to the requester.
+        if ($d->delegate_employee_id === $requester->id) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Resolve a step whose approver was explicitly chosen in the builder.
      *
      * - The selected employee must still exist and be active.
-     * - Self-approval is refused with a message naming the step.
+     * - Self-approval is skipped (returns via `skipped_self` with no assignee)
+     *   so the request continues to the next step in the workflow instead of
+     *   failing with a 422.
      * - An active delegation by that employee routes the work to the delegate;
      *   `delegated_from_id` preserves the original approver for the audit trail.
      *
@@ -158,19 +188,16 @@ class WorkflowResolver
             ]);
         }
 
-        if ($approver->id === $requester->id) {
-            throw ValidationException::withMessages([
-                'workflow' => "Step {$step->step_order} ({$stepLabel}) selects {$approver->full_name}, the person submitting this request. Choose a different approver.",
-            ]);
-        }
-
-        $delegation = $this->activeDelegationFor($approver, $step, $delegations);
+        // A step that selects the submitter normally skips to the next
+        // approver — but if the submitter has handed their authority to a
+        // colleague for this period, that delegate should sign instead.
+        $delegation = $this->activeDelegationFor($approver, $step, $delegations, $requester);
 
         if ($delegation) {
             $delegate = Employee::find($delegation->delegate_employee_id);
 
             // Never delegate back to the requester; fall through to the
-            // selected approver in that case.
+            // selected approver (or the self-skip below) in that case.
             if ($delegate && $delegate->is_active && $delegate->id !== $requester->id) {
                 return [
                     'assignee' => $delegate,
@@ -180,6 +207,20 @@ class WorkflowResolver
                     'delegated' => true,
                 ];
             }
+        }
+
+        // The submitter cannot approve their own request. Skip this step and
+        // let the workflow continue to the next approver (handover logic runs
+        // on the following steps as normal).
+        if ($approver->id === $requester->id) {
+            return [
+                'assignee' => null,
+                'via' => 'skipped_self',
+                'selected_approver_id' => $approver->id,
+                'delegated_from_id' => null,
+                'delegated' => false,
+                'reason' => "Step {$step->step_order} ({$stepLabel}) selected {$approver->full_name}, the person submitting this request; the step was skipped.",
+            ];
         }
 
         return [
@@ -198,7 +239,7 @@ class WorkflowResolver
      *
      * @param  Collection<int, Delegation>|null  $delegations
      */
-    protected function activeDelegationFor(Employee $approver, WorkflowStep $step, ?Collection $delegations = null): ?Delegation
+    protected function activeDelegationFor(Employee $approver, WorkflowStep $step, ?Collection $delegations = null, ?Employee $requester = null): ?Delegation
     {
         $roleIds = array_values(array_filter([
             $step->approval_role_id,
@@ -208,11 +249,12 @@ class WorkflowResolver
 
         $today = now()->toDateString();
 
-        $candidates = ($delegations ?? Delegation::all())->filter(function (Delegation $d) use ($approver, $today) {
+        $candidates = ($delegations ?? Delegation::all())->filter(function (Delegation $d) use ($approver, $today, $requester) {
             return $d->active
+                && ($d->status ?? 'approved') === 'approved'
                 && $d->delegator_employee_id === $approver->id
-                && Carbon::parse($d->start_date)->lte(Carbon::parse($today))
-                && Carbon::parse($d->end_date)->gte(Carbon::parse($today));
+                && $d->coversDate($today)
+                && ($requester === null || $d->coversEmployee($requester));
         })->values();
 
         if ($candidates->isEmpty()) {
@@ -425,14 +467,20 @@ class WorkflowResolver
         }
         $holders = $holders->unique('id')->values();
 
-        // Add active delegates for this role.
+        // Add active delegates for this role (approved, inside the date window,
+        // and covering the requester's organisation scope).
         $delegates = Delegation::where('approval_role_id', $approvalRoleId)
             ->where('active', true)
+            ->where(function ($q) {
+                $q->where('status', 'approved')->orWhereNull('status');
+            })
             ->whereDate('start_date', '<=', now()->toDateString())
             ->whereDate('end_date', '>=', now()->toDateString())
             ->get();
         foreach ($delegates as $d) {
-            // delegate must be within scope? keep simple: add if not requester
+            if (! $d->coversEmployee($requester)) {
+                continue;
+            }
             $emp = Employee::find($d->delegate_employee_id);
             if ($emp && $emp->is_active && $emp->id !== $requester->id && ! $holders->contains('id', $emp->id)) {
                 $holders->push($emp);
@@ -464,6 +512,7 @@ class WorkflowResolver
         $chain = [];
         $present = collect();
         $lastAssigneeId = null;
+        $hadSelfSkip = false;
 
         foreach ($steps as $step) {
             $hasExplicitApprover = (bool) $step->approver_employee_id;
@@ -489,6 +538,27 @@ class WorkflowResolver
                 // person is authoritative. Delegation still applies, and the
                 // original approver is retained for the audit trail.
                 $entry = $this->resolveSelectedApprover($employee, $step, $delegations);
+
+                // The submitter was selected as the approver: skip this step
+                // and continue with the next one in the workflow rather than
+                // failing the whole submission with a 422.
+                if (($entry['via'] ?? null) === 'skipped_self') {
+                    $hadSelfSkip = true;
+                    $chain[] = [
+                        'step_id' => $step->id,
+                        'role' => $step->role_required ?: ($step->approvalRole?->code ?? 'UNKNOWN'),
+                        'role_label' => $step->approvalRole?->name ?? ($step->role_required ?? 'Unknown'),
+                        'assignee_id' => null,
+                        'assignee_name' => null,
+                        'assignee_initials' => null,
+                        'via' => 'skipped_self',
+                        'sla_days' => $step->sla_days ?? 3,
+                        'due_at' => null,
+                        'note' => $entry['reason'] ?? 'Skipped: the selected approver is the requester.',
+                        'assignment_mode' => 'assigned_approver',
+                    ];
+                    continue;
+                }
             } elseif ($assignmentMode === 'shared_queue') {
                 $holders = $this->eligibleHolders($employee, $approvalRoleId, $scopeType);
                 if ($holders->isEmpty() && $step->fallback_approval_role_id) {
@@ -652,6 +722,22 @@ class WorkflowResolver
             }
         }
 
+        // Every configured step selected the requester. Escalate to the final
+        // authority (or deputy DPP) so the request is not stranded without an
+        // approver. If nobody else can sign, fall through to the empty-chain
+        // guard below and surface the clear "no approver" message.
+        $hasRealAssignee = false;
+        foreach ($chain as $entry) {
+            if (! empty($entry['assignee_id']) || (($entry['assignment_mode'] ?? '') === 'shared_queue')) {
+                $hasRealAssignee = true;
+                break;
+            }
+        }
+        if (! $hasRealAssignee && $hadSelfSkip) {
+            $entry = $this->finalAuthorityEntry($request, $employee, $steps, $present);
+            $chain = $entry ? [$entry] : [];
+        }
+
         // Ensure we never return an empty chain — block if truly no approvers
         if ($chain === []) {
             return [];
@@ -724,6 +810,27 @@ class WorkflowResolver
         if ($finalStep?->approver_employee_id) {
             $entry = $this->resolveSelectedApprover($employee, $finalStep, Delegation::all());
             $assignee = $entry['assignee'] ?? null;
+
+            // The selected final authority is the requester: escalate to
+            // another final authority holder (e.g. deputy DPP) rather than
+            // leaving the request without a signatory.
+            if (! $assignee && ($entry['via'] ?? null) === 'skipped_self') {
+                $fallback = $this->standingHolder(
+                    $employee,
+                    $finalStep->approval_role_id ?: 'final_authority',
+                    'both',
+                    exclude: $employee->id,
+                );
+                if ($fallback) {
+                    $assignee = $fallback;
+                    $entry = [
+                        'via' => 'escalated',
+                        'selected_approver_id' => $finalStep->approver_employee_id,
+                        'delegated_from_id' => null,
+                        'delegated' => false,
+                    ];
+                }
+            }
 
             if (! $assignee || $present->contains($assignee->id)) {
                 return null;

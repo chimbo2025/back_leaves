@@ -296,11 +296,14 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('{roleAssignment}', [RoleAssignmentController::class, 'destroy'])->middleware('permission:admin.update');
     });
 
-    // Delegations — a user manages the roles they hold
+    // Delegations — a user manages the roles they hold; final authority
+    // reviews requests created by other holders.
     Route::prefix('delegations')->group(function () {
         Route::get('/', [DelegationController::class, 'index'])->middleware('permission:delegations.view');
         Route::post('/', [DelegationController::class, 'store'])->middleware('permission:delegations.create');
-        Route::post('{delegation}/revoke', [DelegationController::class, 'revoke'])->middleware('permission:delegations.update');
+        Route::post('{delegation}/approve', [DelegationController::class, 'approve'])->middleware('permission:delegations.update');
+        Route::post('{delegation}/reject', [DelegationController::class, 'reject'])->middleware('permission:delegations.update');
+        Route::post('{delegation}/revoke', [DelegationController::class, 'revoke'])->middleware('permission:delegations.view');
     });
 
     // Court cases + handovers (incl. the final-approval gate). Every route

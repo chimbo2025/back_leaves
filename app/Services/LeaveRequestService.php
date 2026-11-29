@@ -583,6 +583,9 @@ class LeaveRequestService
                     ->orWhere('approval_role_id', $assignmentRoleId);
             })
             ->where('active', true)
+            ->where(function ($q) {
+                $q->where('status', 'approved')->orWhereNull('status');
+            })
             ->whereDate('start_date', '<=', now()->toDateString())
             ->whereDate('end_date', '>=', now()->toDateString())
             ->exists();
