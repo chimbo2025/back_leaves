@@ -8,6 +8,7 @@ use App\Models\ApprovalRole;
 use App\Models\Delegation;
 use App\Models\Employee;
 use App\Services\PermissionService;
+use App\Services\NotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -15,6 +16,12 @@ use Illuminate\Validation\ValidationException;
 
 class DelegationController extends Controller
 {
+    protected NotificationService $notifications;
+
+    public function __construct(NotificationService $notifications)
+    {
+        $this->notifications = $notifications;
+    }
     /**
      * The delegation form still speaks legacy role codes, while the resolver
      * targets the dynamic approval-role catalog. Keep the bridge in one place
@@ -218,6 +225,23 @@ class DelegationController extends Controller
             'status' => $approved ? 'approved' : 'pending',
         ]);
 
+        // Notify final authority when a delegation request is submitted for approval.
+        if (! $approved) {
+            $finalAuthorities = Employee::whereHas('roles', function ($q) {
+                $q->whereIn('roles.id', ['FINAL_AUTHORITY', 'DEPUTY_DPP']);
+            })->where('is_active', true)->get();
+            foreach ($finalAuthorities as $fa) {
+                $this->notifications->notify(
+                    $fa->id,
+                    'delegation_request',
+                    "Ombi jipya la uwakilishi: {$delegator->full_name} anamtaka {$delegate->full_name} kwa mamlaka ya {$request->role_id}. / New delegation request: {$delegator->full_name} wants to delegate {$request->role_id} authority to {$delegate->full_name}.",
+                    'in_system',
+                    'delegation',
+                    $delegation->id,
+                );
+            }
+        }
+
         return response()->json(['data' => $delegation->load(['delegator', 'delegate', 'role', 'approvalRole'])], 201);
     }
 
@@ -276,6 +300,32 @@ class DelegationController extends Controller
             'status' => 'approved',
         ]);
 
+        $delegate = Employee::find($delegateId);
+        $delegator = Employee::find($delegation->delegator_employee_id);
+        $startStr = $start ?? $delegation->start_date?->toDateString();
+        $endStr = $end ?? $delegation->end_date?->toDateString();
+
+        if ($delegator) {
+            $this->notifications->notify(
+                $delegator->id,
+                'delegation_approved',
+                "Uwakilishi wako umeidhinishwa: " . ($delegate?->full_name ?? $delegateId) . " atachukua mamlaka ya {$delegation->role_id} kuanzia {$startStr} hadi {$endStr}. / Your delegation request has been approved: " . ($delegate?->full_name ?? $delegateId) . " will hold {$delegation->role_id} authority from {$startStr} to {$endStr}.",
+                'in_system',
+                'delegation',
+                $delegation->id,
+            );
+        }
+        if ($delegate) {
+            $this->notifications->notify(
+                $delegate->id,
+                'delegation_approved',
+                "Umepewa mamlaka ya {$delegation->role_id} kutoka kwa " . ($delegator?->full_name ?? $delegation->delegator_employee_id) . " kuanzia {$startStr} hadi {$endStr}. / You have been granted {$delegation->role_id} authority from " . ($delegator?->full_name ?? $delegation->delegator_employee_id) . " from {$startStr} to {$endStr}.",
+                'in_system',
+                'delegation',
+                $delegation->id,
+            );
+        }
+
         return response()->json(['data' => $delegation->fresh(['delegator', 'delegate', 'role', 'approvalRole'])]);
     }
 
@@ -297,6 +347,17 @@ class DelegationController extends Controller
             'reviewed_at' => now(),
             'review_note' => $data['review_note'] ?? null,
         ]);
+
+        if ($delegation->delegator_employee_id) {
+            $this->notifications->notify(
+                $delegation->delegator_employee_id,
+                'delegation_rejected',
+                "Ombi lako la uwakilishi limekataliwa. / Your delegation request has been rejected.",
+                'in_system',
+                'delegation',
+                $delegation->id,
+            );
+        }
 
         return response()->json(['data' => $delegation->fresh(['delegator', 'delegate', 'role', 'approvalRole'])]);
     }
