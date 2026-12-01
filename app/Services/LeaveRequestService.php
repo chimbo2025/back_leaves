@@ -9,6 +9,7 @@ use App\Events\LeaveRequestSubmitted;
 use App\Models\ApprovalAction;
 use App\Models\Delegation;
 use App\Models\Employee;
+use App\Models\LeaveReason;
 use App\Models\LeaveRequest;
 use App\Models\LeaveRequestDate;
 use App\Models\LeaveType;
@@ -60,8 +61,28 @@ class LeaveRequestService
             'exception_reason' => $data['exception_reason'] ?? null,
             'reason' => $data['reason'] ?? null,
             'request_body' => $this->requestLetterBody($data['request_body'] ?? null, Employee::find($employeeId), $leaveTypeId),
+            ...$this->reasonAndDestination($data),
             'status' => 'draft',
         ]);
+    }
+
+    /**
+     * Statutory reason (with a name snapshot, so the request stays readable if
+     * HR later edits or deletes the reason) and the destination country when
+     * the leave is spent outside Tanzania.
+     *
+     * @return array{leave_reason_id: ?int, leave_reason_name: ?string, destination_country: ?string}
+     */
+    protected function reasonAndDestination(array $data): array
+    {
+        $reason = ! empty($data['leave_reason_id']) ? LeaveReason::find($data['leave_reason_id']) : null;
+        $country = trim((string) ($data['destination_country'] ?? ''));
+
+        return [
+            'leave_reason_id' => $reason?->id,
+            'leave_reason_name' => $reason?->name,
+            'destination_country' => $country === '' ? null : $country,
+        ];
     }
 
     /**
@@ -93,6 +114,7 @@ class LeaveRequestService
             'exception_reason' => $data['exception_reason'] ?? null,
             'reason' => $data['reason'] ?? null,
             'request_body' => $this->requestLetterBody($data['request_body'] ?? null, $request->employee, $data['leave_type_id']),
+            ...$this->reasonAndDestination($data),
             'policy_id' => null,
         ]);
 
@@ -245,11 +267,23 @@ class LeaveRequestService
                 if (! $isShared && ! $entry['assignee_id']) {
                     continue;
                 }
-                $already = WorkflowAssignment::where('request_id', $request->id)
+                $done = WorkflowAssignment::where('request_id', $request->id)
                     ->where('step_id', $entry['step_id'])
                     ->where('status', 'done')
-                    ->exists();
-                if ($already) {
+                    ->latest('id')
+                    ->first();
+                if ($done) {
+                    // HR returning a request has not assessed it yet, so that
+                    // step re-opens; every other decided step stays decided.
+                    if ($this->isHrStep($done) && $this->latestDecision($done) !== 'approved') {
+                        $done->update([
+                            'status' => $firstAssignment === null ? 'pending' : 'queued',
+                            'decided_at' => null,
+                            'due_at' => $entry['due_at'],
+                        ]);
+                        $firstAssignment ??= $done;
+                    }
+
                     continue;
                 }
                 $assignment = $request->assignments()->create([
@@ -361,13 +395,42 @@ class LeaveRequestService
             ]);
         }
 
-        if ($decision === 'approved' && $endDate) {
-            if ($pendingLeft->isNotEmpty()) {
+        // The first HR step decides the return date, the days granted and whether
+        // the leave is paid. Everyone after it - including a second HR step,
+        // which prepares the response letter - reads those and cannot change
+        // them. A chain without an HR approval leaves them to the final approver.
+        $isHrStep = $this->isHrStep($current);
+        $hrAssessed = $this->hrAssessed($request);
+        $isAssessing = $isHrStep && ! $hrAssessed;
+        $writesLetter = $isHrStep && $hrAssessed;
+
+        if ($decision === 'approved' && $hrAssessed && $endDate) {
+            if ($endDate !== $request->end_date?->toDateString()) {
                 throw ValidationException::withMessages([
-                    'end_date' => 'Ni mwidhinishaji wa mwisho pekee anayeweza kuweka tarehe ya kurudi na muda wa likizo.',
+                    'end_date' => 'Tarehe ya kurudi imeshawekwa na HR na haiwezi kubadilishwa hapa (The return date was set by HR).',
                 ]);
             }
-            $this->validateApprovedPeriod($request, $endDate, $actor);
+            $endDate = null;
+        }
+
+        if ($decision === 'approved' && $endDate) {
+            if (! $isHrStep && $pendingLeft->isNotEmpty()) {
+                throw ValidationException::withMessages([
+                    'end_date' => 'Ni HR au mwidhinishaji wa mwisho pekee anayeweza kuweka tarehe ya kurudi na muda wa likizo.',
+                ]);
+            }
+            $this->validateApprovedPeriod($request, $endDate, $actor, $isAssessing);
+        }
+
+        // An HR step that passes the request on must have assessed it. (When HR
+        // is the last step the ordinary final-approval rules below apply.)
+        if ($decision === 'approved' && $isAssessing && $pendingLeft->isNotEmpty()) {
+            if (! $endDate && $request->end_date === null) {
+                throw ValidationException::withMessages(['end_date' => 'HR lazima aweke tarehe ya kurudi kazini (HR must set the return date).']);
+            }
+            if (($signature['is_paid'] ?? null) === null) {
+                throw ValidationException::withMessages(['is_paid' => 'HR lazima aamue kama likizo inalipwa au hailipwi (HR must decide whether the leave is paid).']);
+            }
         }
 
         // Capability AND ownership: assignment alone no longer bypasses the
@@ -408,7 +471,7 @@ class LeaveRequestService
             throw ValidationException::withMessages(['end_date' => 'Weka tarehe ya kurudi (tarehe ya kurejea kazini) kabla ya kuidhinisha likizo hii.']);
         }
 
-        return DB::transaction(function () use ($request, $actor, $decision, $comments, $endDate, $mine, $signature, $isFinalStep) {
+        return DB::transaction(function () use ($request, $actor, $decision, $comments, $endDate, $mine, $signature, $isFinalStep, $isHrStep, $hrAssessed, $isAssessing, $writesLetter) {
             $updated = WorkflowAssignment::where('id', $mine->id)
                 ->where('status', 'pending')
                 ->update(['status' => 'done', 'decided_at' => now()]);
@@ -431,6 +494,31 @@ class LeaveRequestService
                 $this->storeDates($request);
             }
 
+            // The final authority may still follow the HR letter step, so the
+            // letter is saved when HR writes it, not only on final approval.
+            if ($decision === 'approved' && $writesLetter && ! $isFinalStep) {
+                $letter = array_filter([
+                    'reference_number' => $signature['reference_number'] ?? null,
+                    'letter_body' => $signature['letter_body'] ?? null,
+                ], fn ($v) => $v !== null && $v !== '');
+                if (isset($letter['letter_body'])) {
+                    $letter['letter_issued_at'] = now();
+                }
+                if ($letter !== []) {
+                    $request->update($letter);
+                }
+            }
+
+            if ($decision === 'approved' && $isAssessing) {
+                $assessment = array_filter([
+                    'is_paid' => $signature['is_paid'] ?? null,
+                    'approved_days' => $signature['approved_days'] ?? $request->days,
+                ], fn ($v) => $v !== null);
+                if ($assessment !== []) {
+                    $request->update($assessment);
+                }
+            }
+
             $outcome = $this->advanceAfterDecision($request, $actor, $decision, $comments, $mine);
             if (! $outcome['blocked_by_handover']) {
                 // Final approval carries the HR response letter payload (when
@@ -440,13 +528,17 @@ class LeaveRequestService
                 if ($decision === 'approved' && $isFinalStep) {
                     $letter = [];
 
-                    if (array_key_exists('is_paid', $signature)) {
-                        $letter['is_paid'] = $signature['is_paid'];
+                    // Paid status and granted days belong to HR once HR has
+                    // assessed (or is deciding right now).
+                    $mayAssess = ! $isHrStep && ! $hrAssessed;
+
+                    if ($mayAssess && ($signature['is_paid'] ?? null) !== null) {
+                        $letter['is_paid'] = (bool) $signature['is_paid'];
                     }
                     if (array_key_exists('reference_number', $signature) && $signature['reference_number'] !== null && $signature['reference_number'] !== '') {
                         $letter['reference_number'] = $signature['reference_number'];
                     }
-                    if (array_key_exists('approved_days', $signature) && $signature['approved_days'] !== null) {
+                    if ($mayAssess && ($signature['approved_days'] ?? null) !== null) {
                         $letter['approved_days'] = (int) $signature['approved_days'];
                     }
                     if (array_key_exists('letter_body', $signature) && $signature['letter_body'] !== null && $signature['letter_body'] !== '') {
@@ -461,7 +553,7 @@ class LeaveRequestService
                         $days = $request->days ?? '—';
                         $returnDate = $request->end_date ? $request->end_date->copy()->addDay()->toDateString() : '—';
                         $year = $request->decided_at?->year ?? now()->year;
-                        $isPaid = array_key_exists('is_paid', $signature) ? (bool) $signature['is_paid'] : (bool) $request->is_paid;
+                        $isPaid = (bool) ($letter['is_paid'] ?? $request->is_paid);
                         $paidLine = $isPaid
                             ? 'Likizo hii italipwa / Inalipwa (Paid).'
                             : 'Likizo hii hailipwi (Unpaid).';
@@ -509,16 +601,7 @@ class LeaveRequestService
 
                     // Accountant hand-off when paid.
                     if ($request->is_paid) {
-                        $accountingHolder = $this->resolver->standingHolder($actor, 'ACCOUNTING', exclude: $actor->id, scopeType: 'office_wide');
-                        if ($accountingHolder) {
-                            $this->notifications->notify(
-                                $accountingHolder->id,
-                                'payment_handoff',
-                                "{$request->ref} imeidhinishwa na italipwa. Fungua kesi ya malipo kwa mtumishi {$request->employee?->full_name}.",
-                                relatedEntityType: 'leave_request',
-                                relatedEntityId: $request->id,
-                            );
-                        }
+                        app(LeavePayoutService::class)->notifyAccounting($request);
                     }
                 }
                 // who the builder chose as approver, who actually acted (the
@@ -559,6 +642,29 @@ class LeaveRequestService
 
             return $outcome;
         });
+    }
+
+    /** The HR assessment step, whether built from the catalog or a legacy role. */
+    protected function isHrStep(WorkflowAssignment $assignment): bool
+    {
+        $codes = [
+            strtolower((string) $assignment->assigned_role_id),
+            strtolower((string) $assignment->step?->approvalRole?->code),
+        ];
+
+        return array_intersect($codes, ['hr', 'hr_reviewer']) !== [];
+    }
+
+    /** Has an HR step on this request already approved? */
+    protected function hrAssessed(LeaveRequest $request): bool
+    {
+        return $request->assignments()->where('status', 'done')->get()
+            ->contains(fn (WorkflowAssignment $a) => $this->isHrStep($a) && $this->latestDecision($a) === 'approved');
+    }
+
+    protected function latestDecision(WorkflowAssignment $assignment): ?string
+    {
+        return ApprovalAction::where('assignment_id', $assignment->id)->orderByDesc('id')->value('decision');
     }
 
     /**
@@ -745,12 +851,12 @@ class LeaveRequestService
      * Approver-provided return date must respect the policy maximum and must
      * not create overlapping approved leave for the same employee.
      */
-    protected function validateApprovedPeriod(LeaveRequest $request, string $endDate, Employee $actor): void
+    protected function validateApprovedPeriod(LeaveRequest $request, string $endDate, Employee $actor, bool $isHrStep = false): void
     {
         // HR (final authority) may override the balance and max-days-per-request
         // limits when granting extra days to employees who have not used their
         // full entitlement.
-        $isHr = $actor->roles->pluck('id')->contains('HR');
+        $isHr = $isHrStep || $actor->roles->pluck('id')->contains('HR');
 
         $start = $request->start_date->toDateString();
         if (Carbon::parse($endDate)->lt(Carbon::parse($start))) {

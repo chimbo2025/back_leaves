@@ -46,6 +46,13 @@ class LeaveRequestPolicy
             return true;
         }
 
+        // Finance settles approved paid leave, so it may read that request and
+        // its response letter - and nothing else.
+        if ($request->status === 'approved' && $request->is_paid
+            && $this->permissions->can($user, 'leave_payments', 'process')) {
+            return true;
+        }
+
         $scope = $this->scope->forUser($user, AccessScopeService::REQUESTS);
 
         if ($scope->canViewAllZones) {

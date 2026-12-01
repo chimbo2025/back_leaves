@@ -6,7 +6,9 @@ use App\Http\Controllers\Api\CaseController;
 use App\Http\Controllers\Api\DelegationController;
 use App\Http\Controllers\Api\EligibilityController;
 use App\Http\Controllers\Api\LeaveController;
+use App\Http\Controllers\Api\LeaveReasonController;
 use App\Http\Controllers\Api\LeavePaymentController;
+use App\Http\Controllers\Api\LeavePayoutController;
 use App\Http\Controllers\Api\LeavePlanController;
 use App\Http\Controllers\Api\LeaveReturnController;
 use App\Http\Controllers\Api\LeaveWaiverController;
@@ -109,6 +111,12 @@ Route::middleware('auth:sanctum')->group(function () {
         // count; a free type takes policies + workflows with it.
         Route::delete('types/{leaveType}', [LeaveController::class, 'destroyLeaveType'])->middleware('permission:admin.delete');
         Route::get('types', [LeaveController::class, 'leaveTypes']);
+        // Statutory reasons per leave type (e.g. Kanuni 59 / 63). Everyone reads
+        // them for the request form; editing them is policy authoring.
+        Route::get('reasons', [LeaveReasonController::class, 'index']);
+        Route::post('reasons', [LeaveReasonController::class, 'store'])->middleware('permission:policies.edit_policy');
+        Route::match(['put', 'patch'], 'reasons/{reason}', [LeaveReasonController::class, 'update'])->middleware('permission:policies.edit_policy');
+        Route::delete('reasons/{reason}', [LeaveReasonController::class, 'destroy'])->middleware('permission:policies.edit_policy');
         Route::get('policies/current', [LeaveController::class, 'currentPolicies']);
         Route::get('policies/{leaveTypeId}/history', [LeaveController::class, 'policyHistory']);
         Route::get('balance', [LeaveController::class, 'myBalance']);
@@ -176,6 +184,9 @@ Route::middleware('auth:sanctum')->group(function () {
         // per-document medical/ownership decision in both cases.
         Route::get('{leaveRequest}/documents/{document}/download', [RequestController::class, 'downloadDocument']);
         Route::get('{leaveRequest}/signatures', [RequestController::class, 'signatures']);
+        // NAKALA (copy-to) recipients for the response letter; authorised on
+        // `view` of the request inside the controller.
+        Route::get('{leaveRequest}/nakala', [RequestController::class, 'nakala']);
         Route::delete('{leaveRequest}/documents/{document}', [RequestController::class, 'deleteDocument'])->middleware('permission:documents.delete');
         Route::get('{leaveRequest}/approval-insight', [RequestController::class, 'approvalInsight'])->middleware('permission:requests.view');
         Route::get('{leaveRequest}', [RequestController::class, 'show']);
@@ -209,6 +220,12 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('{leaveReturn}/review', [LeaveReturnController::class, 'review'])->middleware('permission:leave_returns.review');
         Route::post('{leaveReturn}/close', [LeaveReturnController::class, 'close'])->middleware('permission:leave_returns.close');
     })->whereNumber('leaveReturn');
+
+    // Paid-leave register: Finance marks an approved paid leave as paid. The
+    // list is filtered per viewer inside the service.
+    Route::get('leave-payouts', [LeavePayoutController::class, 'index']);
+    Route::post('leave-payouts/{leaveRequest}/mark-paid', [LeavePayoutController::class, 'markPaid'])
+        ->middleware('permission:leave_payments.process')->whereNumber('leaveRequest');
 
     // Phase 5 — leave payments (encashment / purchase), HR review and Accounting settlement
     Route::prefix('leave-payments')->group(function () {

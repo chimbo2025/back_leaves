@@ -2,6 +2,8 @@
 
 namespace App\Http\Requests;
 
+use App\Models\LeaveReason;
+use Illuminate\Contracts\Validation\Validator;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -27,7 +29,41 @@ class StoreLeaveRequest extends FormRequest
             'request_body' => ['sometimes', 'nullable', 'string', 'max:4000'],
             'is_emergency_exception' => ['sometimes', 'boolean'],
             'exception_reason' => ['required_if:is_emergency_exception,true', 'sometimes', 'nullable', 'string', 'max:500'],
+            'leave_reason_id' => ['sometimes', 'nullable', 'integer'],
+            // Set only when the employee will spend the leave outside the country.
+            'destination_country' => ['sometimes', 'nullable', 'string', 'max:120'],
         ];
+    }
+
+    /**
+     * A leave type that has active statutory reasons (Emergency, Leave Without
+     * Pay, …) needs one chosen, and it must belong to that type.
+     */
+    public function after(): array
+    {
+        return [function (Validator $validator) {
+            $typeId = $this->input('leave_type_id');
+            if (! $typeId || $validator->errors()->has('leave_type_id')) {
+                return;
+            }
+
+            $reasonId = $this->input('leave_reason_id');
+            if ($reasonId !== null && $reasonId !== '') {
+                $ok = LeaveReason::where('id', $reasonId)
+                    ->where('leave_type_id', $typeId)
+                    ->where('active', true)
+                    ->exists();
+                if (! $ok) {
+                    $validator->errors()->add('leave_reason_id', 'Sababu iliyochaguliwa haihusiani na aina hii ya likizo (The selected reason does not belong to this leave type).');
+                }
+
+                return;
+            }
+
+            if (LeaveReason::where('leave_type_id', $typeId)->where('active', true)->exists()) {
+                $validator->errors()->add('leave_reason_id', 'Chagua sababu ya likizo hii (Select the reason for this leave).');
+            }
+        }];
     }
 
     public function messages(): array

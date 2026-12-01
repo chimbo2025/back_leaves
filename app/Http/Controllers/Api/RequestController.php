@@ -17,6 +17,7 @@ use App\Services\AuditService;
 use App\Services\CaseHandoverService;
 use App\Services\LeaveApprovalSignatureService;
 use App\Services\LeaveRequestService;
+use App\Services\NakalaService;
 use App\Services\PermissionService;
 use App\Services\PolicyService;
 use App\Services\WorkflowResolver;
@@ -117,6 +118,7 @@ class RequestController extends Controller
             // Requester snapshot for the letters — present on every row so the
             // preview does not depend on the viewer's scoped employee list.
             $leaveRequest->setAttribute('employee_org', $this->employeeOrg($leaveRequest->employee));
+            $leaveRequest->setAttribute('paid_marked_by_name', $leaveRequest->paid_marked_by ? $leaveRequest->paidMarker()->value('full_name') : null);
         }
 
         return response()->json(['data' => $paginator]);
@@ -228,6 +230,9 @@ class RequestController extends Controller
             'actor_id' => $seal->actor_id,
             'actor_name' => $names->get($seal->actor_id),
             'approval_action' => $seal->approval_action,
+            // The workflow step that was signed, so the letter can find HR's
+            // signature even when a delegate or a shared-queue holder signed.
+            'step_role' => $seal->metadata_json['actor_role'] ?? null,
             'signature_type' => $seal->signature_type,
             'signature_hash' => $seal->signature_hash,
             'signature_hash_prefix' => substr((string) $seal->signature_hash, 0, 12),
@@ -238,6 +243,14 @@ class RequestController extends Controller
         ])->values();
 
         return response()->json(['data' => $data]);
+    }
+
+    /** NAKALA (copy-to) recipients printed on the response letter. */
+    public function nakala(Request $request, LeaveRequest $leaveRequest, NakalaService $nakala): JsonResponse
+    {
+        $this->authorize('view', $leaveRequest);
+
+        return response()->json(['data' => $nakala->recipients($leaveRequest)]);
     }
 
     /**
@@ -374,7 +387,36 @@ class RequestController extends Controller
         $policy = app(PolicyService::class);
         $ordinal = $policy->annualRequestOrdinal($leaveRequest);
 
+        // The employee's earlier leave records, for whoever is deciding now
+        // (HR sizes the grant from them). Not exposed to other readers.
+        $viewer = $request->user();
+        $viewerId = $viewer->employee?->id;
+        $mayReadHistory = $viewerId === $employee->id
+            || $leaveRequest->assignments()->where('status', 'pending')->where('assigned_employee_id', $viewerId)->exists()
+            || $this->permissions->can($viewer, 'requests', 'view_cross_zone');
+
+        $history = ! $mayReadHistory ? [] : LeaveRequest::with('leaveType')
+            ->where('employee_id', $employee->id)
+            ->where('id', '!=', $leaveRequest->id)
+            ->where('status', '!=', 'draft')
+            ->orderByDesc('start_date')
+            ->limit(50)
+            ->get()
+            ->map(fn (LeaveRequest $r) => [
+                'id' => $r->id,
+                'ref' => $r->ref,
+                'leave_type' => $r->leaveType?->name,
+                'reason' => $r->leave_reason_name ?? $r->reason,
+                'start_date' => $r->start_date?->toDateString(),
+                'end_date' => $r->end_date?->toDateString(),
+                'days' => $r->approved_days ?? $r->days,
+                'status' => $r->status,
+                'is_paid' => $r->is_paid,
+                'paid_marked_at' => $r->paid_marked_at?->toIso8601String(),
+            ])->values();
+
         return response()->json(['data' => [
+            'history' => $history,
             'annual_balance' => $policy->balanceFor($employee->id, $annualType->id),
             'annual_request_number' => $ordinal,
             'payment_eligible' => $ordinal !== null && $ordinal % 2 === 0,
@@ -710,9 +752,10 @@ class RequestController extends Controller
         $isRequester = $viewerEmployeeId !== null && $request->employee_id === $viewerEmployeeId;
 
         return [
-            ...$request->only('id', 'ref', 'reference_number', 'employee_id', 'leave_type_id', 'policy_id', 'start_date', 'end_date', 'days', 'approved_days', 'request_body', 'letter_body', 'letter_issued_at', 'is_paid', 'reason', 'status', 'current_owner_id', 'submitted_at', 'decided_at', 'is_half_day', 'is_emergency_exception', 'exception_reason'),
+            ...$request->only('id', 'ref', 'reference_number', 'employee_id', 'leave_type_id', 'leave_reason_id', 'leave_reason_name', 'destination_country', 'policy_id', 'start_date', 'end_date', 'days', 'approved_days', 'request_body', 'letter_body', 'letter_issued_at', 'is_paid', 'paid_marked_at', 'payment_note', 'reason', 'status', 'current_owner_id', 'submitted_at', 'decided_at', 'is_half_day', 'is_emergency_exception', 'exception_reason'),
             'employee' => $request->employee ? $request->employee->avatarSummary() : null,
             'employee_org' => $this->employeeOrg($request->employee),
+            'paid_marked_by_name' => $request->paidMarker?->full_name,
             'leave_type' => $request->leaveType?->only('code', 'name'),
             'documents' => $this->visibleDocuments($request),
             'assignments' => $assignments->map(function ($a) use ($latestActions, $isRequester) {

@@ -9,10 +9,10 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 class LeaveRequest extends Model
 {
     protected $fillable = [
-        'ref', 'reference_number', 'employee_id', 'leave_type_id', 'policy_id', 'policy_snapshot', 'required_docs_provided',
+        'ref', 'reference_number', 'employee_id', 'leave_type_id', 'leave_reason_id', 'leave_reason_name', 'destination_country', 'policy_id', 'policy_snapshot', 'required_docs_provided',
         'medical_required', 'eligibility_checked_at', 'eligibility_blockers', 'eligibility_ok', 'policy_version', 'workflow_version',
         'start_date', 'end_date', 'days', 'approved_days', 'request_body', 'letter_body', 'letter_issued_at',
-        'is_paid', 'is_half_day', 'is_emergency_exception', 'exception_reason', 'reason',
+        'is_paid', 'paid_marked_at', 'paid_marked_by', 'payment_note', 'is_half_day', 'is_emergency_exception', 'exception_reason', 'reason',
         'status', 'current_owner_id', 'submitted_at', 'decided_at',
     ];
 
@@ -34,6 +34,7 @@ class LeaveRequest extends Model
             'decided_at' => 'datetime',
             'approved_days' => 'integer',
             'letter_issued_at' => 'datetime',
+            'paid_marked_at' => 'datetime',
         ];
     }
 
@@ -50,6 +51,11 @@ class LeaveRequest extends Model
     public function policy(): BelongsTo
     {
         return $this->belongsTo(LeavePolicy::class, 'policy_id');
+    }
+
+    public function paidMarker(): BelongsTo
+    {
+        return $this->belongsTo(Employee::class, 'paid_marked_by');
     }
 
     public function currentOwner(): BelongsTo
