@@ -293,6 +293,7 @@ class DatabaseSeeder extends Seeder
             'notifications' => ['view_own', 'manage_preferences', 'view_sensitive'],
             'report_exports' => ['download', 'cancel'],
             'audit_logs' => ['view'],
+            'leave_payouts' => ['view', 'view_all', 'mark_paid'],
         ];
 
         foreach (['FINAL_AUTHORITY', 'BREAK_GLASS'] as $authorityRole) {
@@ -305,7 +306,12 @@ class DatabaseSeeder extends Seeder
         $matrix['ACCOUNTING'] = [
             'leave_payments' => ['view_cross_zone', 'receive', 'process'],
             'leave_documents' => [],
+            'leave_payouts' => ['view', 'view_all', 'mark_paid'],
         ];
+
+        foreach (['SELF_SERVICE', 'SUPERVISOR', 'DEPT_HEAD', 'ZONAL_HEAD', 'HR'] as $roleId) {
+            $matrix[$roleId]['leave_payouts'] = $roleId === 'HR' ? ['view', 'view_all'] : ['view'];
+        }
 
         $permissionIds = [];
 

@@ -117,7 +117,7 @@ it('exposes the full permission catalog grouped across every module', function (
     // verification page was deleted as dead code, leaving the code decorative.
     // The organization refactor added the two force-delete capabilities, which
     // live in their own `leave_requests` and `employees` modules.
-    expect($catalog)->toHaveCount(108);
+    expect($catalog)->toHaveCount(111);
     expect(collect($catalog)->pluck('module')->unique()->sort()->values()->all())
         ->toBe([
             'admin',
@@ -129,6 +129,7 @@ it('exposes the full permission catalog grouped across every module', function (
             'employees',
             'leave_documents',
             'leave_payments',
+            'leave_payouts',
             'leave_plans',
             'leave_requests',
             'leave_returns',

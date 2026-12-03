@@ -89,7 +89,7 @@ it('enumerates the final authority profile instead of granting a wildcard', func
     // earlier baseline was 107 with those codes, 93 after
     // 2026_10_16_120000 pruned leave_documents.verify_public.)
     expect($codes)->not->toContain('*')
-        ->and($codes)->toHaveCount(95);
+        ->and($codes)->toHaveCount(98);
 
     // Organisation-wide reach still comes from the explicit cross-zone codes,
     // so it survives the sentinel's removal.

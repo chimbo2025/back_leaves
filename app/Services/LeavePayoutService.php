@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use App\Models\Employee;
-use App\Models\EmployeeApprovalRole;
 use App\Models\EmployeeRole;
 use App\Models\LeaveRequest;
 use App\Models\User;
@@ -17,11 +16,6 @@ use Illuminate\Validation\ValidationException;
  */
 class LeavePayoutService
 {
-    /** HR, the DPP and the Deputy DPP follow every payment. */
-    private const OVERSIGHT_ROLES = ['HR', 'FINAL_AUTHORITY', 'DEPUTY_DPP', 'ROLE_DEPUTY_DPP'];
-
-    private const OVERSIGHT_APPROVAL_ROLES = ['hr_reviewer', 'final_authority', 'deputy_dpp', 'role_deputy_dpp'];
-
     public function __construct(
         protected PermissionService $permissions,
         protected NotificationService $notifications,
@@ -43,7 +37,7 @@ class LeavePayoutService
             ->orderByRaw('CASE WHEN paid_marked_at IS NULL THEN 0 ELSE 1 END')
             ->orderByDesc('decided_at');
 
-        if ($this->permissions->can($user, 'leave_payments', 'process') || $this->oversightIds()->contains($viewer->id)) {
+        if ($this->permissions->can($user, 'leave_payouts', 'view_all')) {
             return $query->get();
         }
 
@@ -101,15 +95,8 @@ class LeavePayoutService
     /** Tell everyone who can settle payments that an approved paid leave is waiting. */
     public function notifyAccounting(LeaveRequest $request): void
     {
-        $roleIds = DB::table('role_permissions')
-            ->join('permissions', 'permissions.id', '=', 'role_permissions.permission_id')
-            ->where('permissions.code', 'leave_payments.process')
-            // The DPP holds every code; the hand-off is for Finance.
-            ->where('role_permissions.role_id', '!=', 'FINAL_AUTHORITY')
-            ->where('role_permissions.role_id', '!=', PermissionService::BREAK_GLASS_ROLE)
-            ->pluck('role_permissions.role_id');
-
-        $ids = EmployeeRole::whereIn('role_id', $roleIds)->where('active', true)->pluck('employee_id')->unique();
+        // The DPP holds every code; the hand-off is for Finance.
+        $ids = $this->holdersOf('leave_payouts.mark_paid', ['FINAL_AUTHORITY', PermissionService::BREAK_GLASS_ROLE]);
 
         foreach ($ids->reject(fn ($id) => $id === $request->employee_id) as $id) {
             $this->notifications->notify(
@@ -127,23 +114,25 @@ class LeavePayoutService
     {
         return collect([$request->employee_id])
             ->merge($request->assignments()->where('status', '!=', 'skipped')->pluck('assigned_employee_id'))
-            ->merge($this->oversightIds())
+            ->merge($this->holdersOf('leave_payouts.view_all'))
             ->merge(collect($this->nakala->recipients($request))->pluck('id'))
             ->filter()
             ->unique()
             ->values();
     }
 
-    protected function oversightIds(): Collection
+    /** Employees holding a permission through a role that is in force today. */
+    protected function holdersOf(string $code, array $exceptRoles = []): Collection
     {
         $today = now()->toDateString();
-        $inForce = fn ($q) => $q
-            ->where(fn ($w) => $w->whereNull('effective_from')->orWhereDate('effective_from', '<=', $today))
-            ->where(fn ($w) => $w->whereNull('effective_to')->orWhereDate('effective_to', '>=', $today));
 
-        return $inForce(EmployeeRole::whereIn('role_id', self::OVERSIGHT_ROLES)->where('active', true))
+        return EmployeeRole::where('active', true)
+            ->whereNotIn('role_id', $exceptRoles)
+            ->whereHas('role', fn ($q) => $q->where('active', true)
+                ->whereHas('permissions', fn ($p) => $p->where('code', $code)))
+            ->where(fn ($q) => $q->whereNull('effective_from')->orWhereDate('effective_from', '<=', $today))
+            ->where(fn ($q) => $q->whereNull('effective_to')->orWhereDate('effective_to', '>=', $today))
             ->pluck('employee_id')
-            ->merge($inForce(EmployeeApprovalRole::whereIn('approval_role_id', self::OVERSIGHT_APPROVAL_ROLES))->pluck('employee_id'))
             ->unique()
             ->values();
     }

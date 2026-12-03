@@ -49,7 +49,8 @@ class LeaveRequestPolicy
         // Finance settles approved paid leave, so it may read that request and
         // its response letter - and nothing else.
         if ($request->status === 'approved' && $request->is_paid
-            && $this->permissions->can($user, 'leave_payments', 'process')) {
+            && ($this->permissions->can($user, 'leave_payouts', 'view_all')
+                || $this->permissions->can($user, 'leave_payouts', 'mark_paid'))) {
             return true;
         }
 

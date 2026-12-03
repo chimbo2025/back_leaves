@@ -189,4 +189,7 @@ it('records who marked a paid leave as paid and shows it to those concerned', fu
 
     // An unrelated employee does not.
     expect(test()->getJson('/api/leave-payouts', bearer('u10'))->json('data'))->toBe([]);
+
+    // HR follows payments but does not record them.
+    test()->postJson("/api/leave-payouts/{$request->id}/mark-paid", [], bearer('u3'))->assertStatus(403);
 });

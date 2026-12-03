@@ -28,6 +28,9 @@ return [
      * has an effect. "See RBAC docs" is not an enforcement point.
      */
     'references' => [
+        'leave_payouts.view' => 'routes/api.php: GET api/leave-payouts (permission:leave_payouts.view)',
+        'leave_payouts.view_all' => 'app/Services/LeavePayoutService.php::visibleTo (can leave_payouts view_all)',
+        'leave_payouts.mark_paid' => 'routes/api.php: POST api/leave-payouts/{id}/mark-paid (permission:leave_payouts.mark_paid)',
         'requests.view' => 'routes/api.php: GET api/requests (permission:requests.view) + app/Policies/LeaveRequestPolicy.php::view',
         'requests.create' => 'routes/api.php: POST api/requests (permission:requests.create)',
         'requests.approve' => 'app/Services/LeaveRequestService.php::decide for approved decisions (can requests approve) + components/leave/leave-sidebar.tsx',

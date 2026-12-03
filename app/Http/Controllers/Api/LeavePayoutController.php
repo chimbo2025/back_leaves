@@ -20,7 +20,7 @@ class LeavePayoutController extends Controller
     {
         return response()->json([
             'data' => $this->payouts->visibleTo($request->user())->map(fn (LeaveRequest $r) => $this->row($r))->values(),
-            'can_mark' => $this->permissions->can($request->user(), 'leave_payments', 'process'),
+            'can_mark' => $this->permissions->can($request->user(), 'leave_payouts', 'mark_paid'),
         ]);
     }
 

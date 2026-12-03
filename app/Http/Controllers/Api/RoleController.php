@@ -5,8 +5,12 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreRoleRequest;
 use App\Http\Requests\UpdateRoleRequest;
+use App\Models\ApprovalRole;
 use App\Models\Permission;
 use App\Models\Role;
+use App\Models\User;
+use App\Models\WorkflowStep;
+use App\Support\ApprovalRoleMap;
 use App\Services\AuditService;
 use App\Services\PermissionService;
 use Illuminate\Http\JsonResponse;
@@ -22,6 +26,8 @@ use Illuminate\Validation\ValidationException;
  */
 class RoleController extends Controller
 {
+    private const LOCKOUT_CODES = ['admin.view', 'admin.update'];
+
     public function __construct(
         protected AuditService $audit,
         protected PermissionService $permissions,
@@ -76,6 +82,8 @@ class RoleController extends Controller
             ]);
         }
 
+        $this->assertMayChange($form->user(), $form->input('permissions', []));
+
         $id = $form->input('id') ?: 'ROLE_'.strtoupper(Str::slug($form->input('name'), '_'));
         $role = Role::create([
             'id' => $id,
@@ -105,6 +113,23 @@ class RoleController extends Controller
             throw ValidationException::withMessages([
                 'is_final_authority' => 'The final-authority flag is fixed and can only be changed by a migration.',
             ]);
+        }
+
+        if ($form->has('permissions')) {
+            $requested = $form->input('permissions', []);
+            $current = $this->permissions->codesForRole((string) $role->id)->all();
+
+            // Both directions: nobody may give, or take away, what they do not hold.
+            $this->assertMayChange($form->user(), [
+                ...array_diff($requested, $current),
+                ...array_diff($current, $requested),
+            ]);
+
+            if ($role->is_final_authority && array_diff(self::LOCKOUT_CODES, $requested) !== []) {
+                throw ValidationException::withMessages([
+                    'permissions' => ['Final Authority must keep '.implode(' and ', self::LOCKOUT_CODES).', otherwise nobody could administer permissions again.'],
+                ]);
+            }
         }
 
         $role->update(collect($form->validated())->except(['permissions'])->all());
@@ -156,9 +181,15 @@ class RoleController extends Controller
             ], 422);
         }
 
+        // Routing reads the approval role of a step and only falls back to the
+        // legacy role pointer, so both have to be searched.
+        $approvalRoleIds = $this->approvalRoleIdsFor((string) $role->id);
+
         $steps = DB::table('workflow_steps')
             ->join('workflow_definitions', 'workflow_definitions.id', '=', 'workflow_steps.workflow_def_id')
-            ->where('workflow_steps.role_required', $role->id)
+            ->where(fn ($q) => $q->where('workflow_steps.role_required', $role->id)
+                ->orWhereIn('workflow_steps.approval_role_id', $approvalRoleIds)
+                ->orWhereIn('workflow_steps.fallback_approval_role_id', $approvalRoleIds))
             ->orderBy('workflow_definitions.id')
             ->orderBy('workflow_steps.step_order')
             ->get([
@@ -200,12 +231,34 @@ class RoleController extends Controller
                 ], 422);
             }
 
-            // One write for the whole set: every step the role held now resolves
-            // through the target role, so no chain is left pointing at a role
-            // that grants nothing.
-            DB::table('workflow_steps')
-                ->whereIn('id', $steps->pluck('id'))
-                ->update(['role_required' => $target->id]);
+            $targetApprovalId = $this->approvalRoleIdsFor((string) $target->id)[0] ?? null;
+            $rows = WorkflowStep::whereIn('id', $steps->pluck('id'))->get();
+
+            if ($targetApprovalId === null && $rows->contains(fn (WorkflowStep $s) => in_array($s->approval_role_id, $approvalRoleIds, true))) {
+                return response()->json([
+                    'message' => 'Nafasi uliyochagua haina nafasi ya uidhinishaji inayolingana.',
+                    'errors' => ['reassign_to' => ['The chosen role has no matching approval role, so it cannot take over workflow steps.']],
+                ], 422);
+            }
+
+            DB::transaction(function () use ($rows, $role, $target, $approvalRoleIds, $targetApprovalId) {
+                foreach ($rows as $step) {
+                    $changes = [];
+                    $primary = $step->role_required === $role->id || in_array($step->approval_role_id, $approvalRoleIds, true);
+
+                    if ($primary) {
+                        $changes['role_required'] = $target->id;
+                        $changes['approval_role_id'] = $targetApprovalId;
+                        // The person named for the old role does not carry over.
+                        $changes['approver_employee_id'] = null;
+                    }
+                    if (in_array($step->fallback_approval_role_id, $approvalRoleIds, true)) {
+                        $changes['fallback_approval_role_id'] = $targetApprovalId;
+                    }
+
+                    DB::table('workflow_steps')->where('id', $step->id)->update($changes);
+                }
+            });
 
             $this->audit->append('workflow', 'reassign_steps', 'update', $form->user()->id, [
                 'from_role' => $role->id,
@@ -242,6 +295,9 @@ class RoleController extends Controller
             return response()->json(['data' => ['id' => $role->id, 'active' => true]]);
         }
 
+        // Restoring switches every permission of the role back on for its holders.
+        $this->assertMayChange($form->user(), $this->permissions->codesForRole((string) $role->id)->all());
+
         $this->invalidatePermsCache($role);
 
         $name = $role->name;
@@ -253,6 +309,32 @@ class RoleController extends Controller
         ]);
 
         return response()->json(['data' => $role->fresh()->load('permissions')]);
+    }
+
+    /**
+     * An administrator can only hand out (or remove) permissions they hold
+     * themselves, so editing a role cannot be used to escalate. The final
+     * authority is exempt: it is the top of the hierarchy.
+     *
+     * @param  array<int,string>  $codes
+     */
+    protected function assertMayChange(User $actor, array $codes): void
+    {
+        $isFinalAuthority = $actor->employee !== null
+            && $this->permissions->activeAssignments($actor->employee->id)
+                ->contains(fn ($assignment) => (bool) $assignment->role?->is_final_authority);
+
+        if ($isFinalAuthority) {
+            return;
+        }
+
+        $excess = array_values(array_diff(array_unique($codes), $this->permissions->codesFor($actor)));
+
+        if ($excess !== []) {
+            throw ValidationException::withMessages([
+                'permissions' => ['You cannot grant or remove permissions you do not hold yourself: '.implode(', ', $excess)],
+            ]);
+        }
     }
 
     protected function syncPermissions(Role $role, array $codes): void
@@ -272,6 +354,22 @@ class RoleController extends Controller
         }
 
         $role->permissions()->sync(Permission::whereIn('code', $codes)->pluck('id'));
+    }
+
+    /**
+     * Approval-catalog roles that stand for a permission role (DEPT_HEAD is
+     * department_head, ROLE_X is x).
+     *
+     * @return list<string>
+     */
+    protected function approvalRoleIdsFor(string $roleId): array
+    {
+        return ApprovalRole::all(['id', 'code'])
+            ->filter(fn (ApprovalRole $a) => $a->id === $roleId
+                || in_array($roleId, ApprovalRoleMap::legacyRoleIdsFor((string) $a->code), true))
+            ->pluck('id')
+            ->values()
+            ->all();
     }
 
     /** Permission codes are cached per user; drop them for everyone holding the role. */

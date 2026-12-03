@@ -62,6 +62,7 @@ class PermissionService
         'leave_returns.report_own',
         'leave_returns.view_own',
         'leave_payments.view_own',
+        'leave_payouts.view',
         'leave_documents.view_own',
         'leave_documents.download_own',
         'reports.view_own',

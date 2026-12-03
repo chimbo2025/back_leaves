@@ -230,9 +230,9 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Paid-leave register: Finance marks an approved paid leave as paid. The
     // list is filtered per viewer inside the service.
-    Route::get('leave-payouts', [LeavePayoutController::class, 'index']);
+    Route::get('leave-payouts', [LeavePayoutController::class, 'index'])->middleware('permission:leave_payouts.view');
     Route::post('leave-payouts/{leaveRequest}/mark-paid', [LeavePayoutController::class, 'markPaid'])
-        ->middleware('permission:leave_payments.process')->whereNumber('leaveRequest');
+        ->middleware('permission:leave_payouts.mark_paid')->whereNumber('leaveRequest');
 
     // Phase 5 — leave payments (encashment / purchase), HR review and Accounting settlement
     Route::prefix('leave-payments')->group(function () {
