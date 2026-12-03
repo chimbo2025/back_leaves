@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\AuditController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\CaseController;
 use App\Http\Controllers\Api\DelegationController;
+use App\Http\Controllers\Api\DocumentLibraryController;
 use App\Http\Controllers\Api\EligibilityController;
 use App\Http\Controllers\Api\LeaveController;
 use App\Http\Controllers\Api\LeaveReasonController;
@@ -220,6 +221,12 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('{leaveReturn}/review', [LeaveReturnController::class, 'review'])->middleware('permission:leave_returns.review');
         Route::post('{leaveReturn}/close', [LeaveReturnController::class, 'close'])->middleware('permission:leave_returns.close');
     })->whereNumber('leaveReturn');
+
+    // Document history: saved letters and supporting files across the requests
+    // the caller may view (each row is filtered by the request/document policy).
+    Route::get('documents', [DocumentLibraryController::class, 'index'])->middleware('permission:documents.view');
+    Route::get('documents/letters/{snapshot}', [DocumentLibraryController::class, 'letter'])
+        ->middleware('permission:documents.view')->whereNumber('snapshot');
 
     // Paid-leave register: Finance marks an approved paid leave as paid. The
     // list is filtered per viewer inside the service.

@@ -217,6 +217,8 @@ class LeaveRequestService
             ]);
         });
 
+        app(LetterArchiveService::class)->archiveQuietly($request, $request->employee_id);
+
         return $request->fresh(['assignments', 'employee', 'leaveType', 'policy']);
     }
 
@@ -304,6 +306,8 @@ class LeaveRequestService
             }
             $this->audit->append('leave_request', (string) $request->id, 'resubmit', $actorUserId, ['ref' => $request->ref]);
         });
+
+        app(LetterArchiveService::class)->archiveQuietly($request, $request->employee_id);
 
         return $request->fresh(['assignments', 'employee', 'leaveType', 'policy']);
     }
@@ -471,7 +475,7 @@ class LeaveRequestService
             throw ValidationException::withMessages(['end_date' => 'Weka tarehe ya kurudi (tarehe ya kurejea kazini) kabla ya kuidhinisha likizo hii.']);
         }
 
-        return DB::transaction(function () use ($request, $actor, $decision, $comments, $endDate, $mine, $signature, $isFinalStep, $isHrStep, $hrAssessed, $isAssessing, $writesLetter) {
+        $outcome = DB::transaction(function () use ($request, $actor, $decision, $comments, $endDate, $mine, $signature, $isFinalStep, $isHrStep, $hrAssessed, $isAssessing, $writesLetter) {
             $updated = WorkflowAssignment::where('id', $mine->id)
                 ->where('status', 'pending')
                 ->update(['status' => 'done', 'decided_at' => now()]);
@@ -642,6 +646,14 @@ class LeaveRequestService
 
             return $outcome;
         });
+
+        // Outcomes go into the document history once they are committed.
+        $request->refresh();
+        if (in_array($request->status, ['approved', 'rejected', 'returned_for_correction'], true)) {
+            app(LetterArchiveService::class)->archiveQuietly($request, $actor->id);
+        }
+
+        return $outcome;
     }
 
     /** The HR assessment step, whether built from the catalog or a legacy role. */
@@ -819,6 +831,7 @@ class LeaveRequestService
             foreach ($request->documents()->get() as $document) {
                 if ($document->file_ref) {
                     Storage::disk('local')->delete($document->file_ref);
+                    app(DocumentContentStore::class)->forget($document);
                 }
             }
 

@@ -10,11 +10,12 @@ use App\Models\LeaveDocument;
 use App\Models\LeaveRequest;
 use App\Models\LeaveType;
 use App\Models\ApprovalAction;
-use App\Models\ApprovalSignature;
 use App\Models\WorkflowAssignment;
 use App\Services\AccessScopeService;
 use App\Services\AuditService;
 use App\Services\CaseHandoverService;
+use App\Services\DocumentContentStore;
+use App\Services\LetterArchiveService;
 use App\Services\LeaveApprovalSignatureService;
 use App\Services\LeaveRequestService;
 use App\Services\NakalaService;
@@ -218,31 +219,7 @@ class RequestController extends Controller
     {
         $this->authorize('view', $leaveRequest);
 
-        $seals = ApprovalSignature::where('leave_request_id', $leaveRequest->id)
-            ->orderBy('signed_at')
-            ->orderBy('id')
-            ->get();
-
-        $names = Employee::whereIn('id', $seals->pluck('actor_id')->unique())->pluck('full_name', 'id');
-
-        $data = $seals->map(fn (ApprovalSignature $seal) => [
-            'id' => $seal->id,
-            'actor_id' => $seal->actor_id,
-            'actor_name' => $names->get($seal->actor_id),
-            'approval_action' => $seal->approval_action,
-            // The workflow step that was signed, so the letter can find HR's
-            // signature even when a delegate or a shared-queue holder signed.
-            'step_role' => $seal->metadata_json['actor_role'] ?? null,
-            'signature_type' => $seal->signature_type,
-            'signature_hash' => $seal->signature_hash,
-            'signature_hash_prefix' => substr((string) $seal->signature_hash, 0, 12),
-            'signed_at' => $seal->signed_at?->toDateTimeString(),
-            // Null for decisions made before the image was captured (or when
-            // the ceremony supplied only the opaque attestation hash).
-            'image_data_url' => $this->signatures->imageDataUrl($seal),
-        ])->values();
-
-        return response()->json(['data' => $data]);
+        return response()->json(['data' => app(LetterArchiveService::class)->seals($leaveRequest)]);
     }
 
     /** NAKALA (copy-to) recipients printed on the response letter. */
@@ -485,6 +462,7 @@ class RequestController extends Controller
             'uploaded_by_user_id' => $request->user()->id,
             'uploaded_at' => now(),
         ]);
+        app(DocumentContentStore::class)->keep($doc);
 
         return response()->json(['data' => $doc], 201);
     }
@@ -505,6 +483,7 @@ class RequestController extends Controller
         $fileRef = $doc->file_ref;
 
         $doc->delete();
+        app(DocumentContentStore::class)->forget($doc);
 
         // Remove the stored file too. A metadata row deleted while the blob
         // survives on disk is an orphaned copy of someone's medical record.
@@ -582,7 +561,7 @@ class RequestController extends Controller
 
         $this->authorize('view', $doc);
 
-        if (! $doc->file_ref || ! Storage::disk('local')->exists($doc->file_ref)) {
+        if (! app(DocumentContentStore::class)->ensureOnDisk($doc)) {
             return response()->json(['message' => 'Faili ya nyaraka haipo kwenye hifadhi'], 404);
         }
 
