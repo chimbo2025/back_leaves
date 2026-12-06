@@ -286,6 +286,15 @@ class ReportController extends Controller
     // Legacy Report Endpoints (kept for backward compatibility)
     // ============================================================
 
+    /** @return array<string,string> The optional zone / department / leave-type page filters. */
+    protected function pageFilters(Request $request): array
+    {
+        return array_filter(
+            array_map(fn ($v) => is_string($v) ? $v : null, $request->only(['zone_id', 'department_id', 'leave_type_id'])),
+            fn ($v) => $v !== null && $v !== '',
+        );
+    }
+
     protected function range(Request $request): array
     {
         $defaultFrom = now()->startOfYear()->toDateString();
@@ -332,7 +341,7 @@ class ReportController extends Controller
 
     public function approverQueue(Request $request): JsonResponse
     {
-        return response()->json(['data' => app(ReportService::class)->approverQueue($request->user())]);
+        return response()->json(['data' => app(ReportService::class)->approverQueue($request->user(), $this->pageFilters($request))]);
     }
 
     public function zoneCoverage(Request $request): JsonResponse
@@ -342,7 +351,7 @@ class ReportController extends Controller
             'to' => 'required|date_format:Y-m-d|after_or_equal:from',
         ]);
 
-        return response()->json(['data' => app(ReportService::class)->zoneCoverage($request->input('from'), $request->input('to'), $request->user())]);
+        return response()->json(['data' => app(ReportService::class)->zoneCoverage($request->input('from'), $request->input('to'), $request->user(), $this->pageFilters($request))]);
     }
 
     public function upcoming(Request $request): JsonResponse
@@ -356,7 +365,7 @@ class ReportController extends Controller
     {
         [$from, $to] = $this->range($request);
 
-        return response()->json(['data' => app(ReportService::class)->monthly($from, $to, $request->user())]);
+        return response()->json(['data' => app(ReportService::class)->monthly($from, $to, $request->user(), $this->pageFilters($request))]);
     }
 
     public function forecast(Request $request): JsonResponse

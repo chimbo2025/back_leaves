@@ -409,3 +409,23 @@ it('limits coverage and the approver queue to the caller scope', function () {
 
     expect($pembaQueue)->toBeLessThanOrEqual($hrQueue);
 });
+
+it('narrows coverage, monthly and the approver queue with page filters', function () {
+    $hr = apiLogin('u3');
+    $headers = ['Authorization' => "Bearer {$hr}"];
+    $range = 'from=2000-01-01&to=2100-12-31';
+
+    $all = collect($this->getJson("/api/reports/coverage?{$range}", $headers)->assertOk()->json('data'));
+    $oneZone = collect($this->getJson("/api/reports/coverage?{$range}&zone_id=z4", $headers)->assertOk()->json('data'));
+    expect($oneZone->pluck('zone_id')->unique()->all())->toBe(['z4']);
+    expect($oneZone->sum('staff'))->toBeLessThan($all->sum('staff'));
+
+    $allDays = collect($this->getJson("/api/reports/monthly?{$range}", $headers)->assertOk()->json('data'))->sum('days');
+    $pembaDays = collect($this->getJson("/api/reports/monthly?{$range}&zone_id=z4", $headers)->assertOk()->json('data'))->sum('days');
+    expect($pembaDays)->toBeLessThan($allDays);
+
+    $this->getJson('/api/reports/bottleneck/approvers?zone_id=z4', $headers)->assertOk();
+
+    $approved = $this->getJson('/api/reports/summary?leave_status=approved', $headers)->assertOk()->json('data.status_mix');
+    expect(collect($approved)->pluck('status')->unique()->all())->toBe(['approved']);
+});

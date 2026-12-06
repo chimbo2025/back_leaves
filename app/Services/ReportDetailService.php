@@ -52,7 +52,12 @@ class ReportDetailService
         $filters->applyIdentities($query);
 
         if (! empty($extra['leave_status'])) {
-            $query->where('status', $extra['leave_status']);
+            $query->where('leave_requests.status', $extra['leave_status']);
+        }
+
+        // The page-level status filter narrows every request-based total and table.
+        if (! empty($filters->get('leave_status'))) {
+            $query->where('leave_requests.status', $filters->get('leave_status'));
         }
 
         if (! empty($extra['leave_type_id'])) {

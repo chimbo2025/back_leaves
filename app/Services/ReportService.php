@@ -49,6 +49,29 @@ class ReportService
         return $this->accessScope->applyEmployeeColumnScope($query, $alias, $scope->allowedZoneIds, $scope->allowedDepartmentIds);
     }
 
+    /**
+     * Optional page filters (zone, department, leave type) on a query that
+     * joins employees and, when $withLeaveType is true, leave_requests.
+     *
+     * @param  array<string,mixed>  $filters
+     */
+    protected function narrow(Builder $query, array $filters, bool $withLeaveType = true): Builder
+    {
+        if (! empty($filters['zone_id'])) {
+            $query->where('employees.zone_id', $filters['zone_id']);
+        }
+
+        if (! empty($filters['department_id'])) {
+            $query->where('employees.department_id', $filters['department_id']);
+        }
+
+        if ($withLeaveType && ! empty($filters['leave_type_id'])) {
+            $query->where('leave_requests.leave_type_id', $filters['leave_type_id']);
+        }
+
+        return $query;
+    }
+
     /** Same contract for Eloquent LeaveRequest queries. */
     protected function restrictRequests(Builder $query, User $user): Builder
     {
@@ -202,7 +225,7 @@ class ReportService
     }
 
     /** Approved leave days per calendar month (from the exact date rows). */
-    public function monthly(string $from, string $to, User $user): array
+    public function monthly(string $from, string $to, User $user, array $filters = []): array
     {
         $query = LeaveRequestDate::query()
             ->join('leave_requests', 'leave_requests.id', '=', 'leave_request_dates.request_id')
@@ -211,6 +234,7 @@ class ReportService
             ->whereBetween('leave_request_dates.the_date', [$from, $to]);
 
         $this->restrict($query, $user);
+        $this->narrow($query, $filters);
 
         // DATE_FORMAT is MySQL-only; SQLite (test database) uses strftime.
         $monthExpr = DB::connection()->getDriverName() === 'sqlite'
@@ -289,7 +313,7 @@ class ReportService
      * a request still in the approval chain, and "overdue" means the step's
      * due date has passed.
      */
-    public function approverQueue(User $user): array
+    public function approverQueue(User $user, array $filters = []): array
     {
         $query = WorkflowAssignment::query()
             ->where('workflow_assignments.status', 'pending')
@@ -300,6 +324,7 @@ class ReportService
             ->whereIn('leave_requests.status', ['submitted', 'under_review']);
 
         $this->restrict($query, $user);
+        $this->narrow($query, $filters);
 
         $now = now()->toDateTimeString();
 
@@ -329,10 +354,11 @@ class ReportService
      * approved leave dates. Headcount is the active staff the caller may see,
      * so the denominator and the absences always come from the same scope.
      */
-    public function zoneCoverage(string $from, string $to, User $user): array
+    public function zoneCoverage(string $from, string $to, User $user, array $filters = []): array
     {
         $staffQuery = Employee::query()->where('is_active', true);
         $this->restrict($staffQuery, $user);
+        $this->narrow($staffQuery, $filters, false);
         $staff = $staffQuery->select('zone_id', DB::raw('COUNT(*) as total'))->groupBy('zone_id')->pluck('total', 'zone_id');
 
         $absentQuery = LeaveRequestDate::query()
@@ -341,6 +367,7 @@ class ReportService
             ->where('leave_requests.status', self::APPROVED)
             ->whereBetween('leave_request_dates.the_date', [$from, $to]);
         $this->restrict($absentQuery, $user);
+        $this->narrow($absentQuery, $filters);
 
         $absent = $absentQuery
             ->select('employees.zone_id', 'leave_request_dates.the_date', DB::raw('COUNT(DISTINCT leave_requests.employee_id) as absent'))
