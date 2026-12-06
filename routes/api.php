@@ -402,6 +402,8 @@ Route::middleware('auth:sanctum')->group(function () {
             Route::get('department', [ReportController::class, 'byDepartment']);
             Route::get('type', [ReportController::class, 'byType']);
             Route::get('bottleneck', [ReportController::class, 'bottleneck']);
+            Route::get('bottleneck/approvers', [ReportController::class, 'approverQueue']);
+            Route::get('coverage', [ReportController::class, 'zoneCoverage']);
             Route::get('upcoming', [ReportController::class, 'upcoming']);
             Route::get('monthly', [ReportController::class, 'monthly']);
             Route::get('forecast', [ReportController::class, 'forecast']);

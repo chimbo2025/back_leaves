@@ -385,3 +385,27 @@ it('refuses document uploads against another zone request', function () {
     $this->postJson('/api/requests/'.requestId(PEMBA_REF).'/documents', $file, ['Authorization' => "Bearer {$hr}"])
         ->assertStatus(201);
 });
+
+it('limits coverage and the approver queue to the caller scope', function () {
+    $pemba = apiLogin('u5');
+    $hr = apiLogin('u3');
+    $query = '?from=2000-01-01&to=2100-12-31';
+
+    $pembaZones = collect($this->getJson('/api/reports/coverage'.$query, ['Authorization' => "Bearer {$pemba}"])
+        ->assertOk()->json('data'));
+    $hrZones = collect($this->getJson('/api/reports/coverage'.$query, ['Authorization' => "Bearer {$hr}"])
+        ->assertOk()->json('data'));
+
+    expect($pembaZones->pluck('zone_id')->unique()->all())->toBe(['z4']);
+    expect($hrZones->count())->toBeGreaterThan($pembaZones->count());
+    expect($pembaZones->sum('staff'))->toBeLessThan($hrZones->sum('staff'));
+
+    $this->getJson('/api/reports/coverage', ['Authorization' => "Bearer {$hr}"])->assertStatus(422);
+
+    $pembaQueue = collect($this->getJson('/api/reports/bottleneck/approvers', ['Authorization' => "Bearer {$pemba}"])
+        ->assertOk()->json('data'))->sum('pending');
+    $hrQueue = collect($this->getJson('/api/reports/bottleneck/approvers', ['Authorization' => "Bearer {$hr}"])
+        ->assertOk()->json('data'))->sum('pending');
+
+    expect($pembaQueue)->toBeLessThanOrEqual($hrQueue);
+});

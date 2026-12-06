@@ -105,10 +105,11 @@ class ReportDetailService
             ->whereHas('employee', fn (Builder $q) => $q->where('gender', $gender));
     }
 
-    /** Zone-usage detail base: all in-range statuses for one zone. */
+    /** Zone-usage detail base: approved and in-review requests for one zone. */
     public function zoneUsage(User $user, LeaveReportFilters $filters, string $zoneId): Builder
     {
         return $this->baseRequests($user, $filters)
+            ->whereIn('leave_requests.status', ['approved', 'under_review'])
             ->whereHas('employee', fn (Builder $q) => $q->where('zone_id', $zoneId));
     }
 
@@ -193,6 +194,7 @@ class ReportDetailService
     protected function zoneAggregates(User $user, LeaveReportFilters $filters): array
     {
         $rows = $this->baseRequests($user, $filters)
+            ->whereIn('leave_requests.status', ['approved', 'under_review'])
             ->join('employees', 'employees.id', '=', 'leave_requests.employee_id')
             ->leftJoin('zones', 'zones.id', '=', 'employees.zone_id')
             ->selectRaw('employees.zone_id as zone_id, zones.short as zone, zones.name as zone_name, COUNT(*) as requests, COALESCE(SUM(leave_requests.days), 0) as days')

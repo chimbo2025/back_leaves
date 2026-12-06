@@ -283,4 +283,87 @@ class ReportService
             ->values()
             ->all();
     }
+
+    /**
+     * Open approval steps per approver. The queue counts every pending step on
+     * a request still in the approval chain, and "overdue" means the step's
+     * due date has passed.
+     */
+    public function approverQueue(User $user): array
+    {
+        $query = WorkflowAssignment::query()
+            ->where('workflow_assignments.status', 'pending')
+            ->join('leave_requests', 'leave_requests.id', '=', 'workflow_assignments.request_id')
+            ->join('employees', 'employees.id', '=', 'leave_requests.employee_id')
+            ->join('employees as approvers', 'approvers.id', '=', 'workflow_assignments.assigned_employee_id')
+            ->leftJoin('positions', 'positions.id', '=', 'approvers.position_id')
+            ->whereIn('leave_requests.status', ['submitted', 'under_review']);
+
+        $this->restrict($query, $user);
+
+        $now = now()->toDateTimeString();
+
+        return $query->select(
+            'workflow_assignments.assigned_employee_id as employee_id',
+            'approvers.full_name as name',
+            'positions.title as title',
+            DB::raw('COUNT(*) as pending'),
+            DB::raw("SUM(CASE WHEN workflow_assignments.due_at IS NOT NULL AND workflow_assignments.due_at < '{$now}' THEN 1 ELSE 0 END) as overdue"),
+        )
+            ->groupBy('workflow_assignments.assigned_employee_id', 'approvers.full_name', 'positions.title')
+            ->orderByDesc('overdue')
+            ->orderByDesc('pending')
+            ->get()
+            ->map(fn ($r) => [
+                'employee_id' => $r->employee_id,
+                'name' => $r->name,
+                'title' => $r->title,
+                'pending' => (int) $r->pending,
+                'overdue' => (int) $r->overdue,
+            ])
+            ->all();
+    }
+
+    /**
+     * Staff out per day for every office in the caller's scope, from the exact
+     * approved leave dates. Headcount is the active staff the caller may see,
+     * so the denominator and the absences always come from the same scope.
+     */
+    public function zoneCoverage(string $from, string $to, User $user): array
+    {
+        $staffQuery = Employee::query()->where('is_active', true);
+        $this->restrict($staffQuery, $user);
+        $staff = $staffQuery->select('zone_id', DB::raw('COUNT(*) as total'))->groupBy('zone_id')->pluck('total', 'zone_id');
+
+        $absentQuery = LeaveRequestDate::query()
+            ->join('leave_requests', 'leave_requests.id', '=', 'leave_request_dates.request_id')
+            ->join('employees', 'employees.id', '=', 'leave_requests.employee_id')
+            ->where('leave_requests.status', self::APPROVED)
+            ->whereBetween('leave_request_dates.the_date', [$from, $to]);
+        $this->restrict($absentQuery, $user);
+
+        $absent = $absentQuery
+            ->select('employees.zone_id', 'leave_request_dates.the_date', DB::raw('COUNT(DISTINCT leave_requests.employee_id) as absent'))
+            ->groupBy('employees.zone_id', 'leave_request_dates.the_date')
+            ->get()
+            ->groupBy('zone_id');
+
+        $zones = Zone::query()->get(['id', 'name', 'short'])->keyBy('id');
+
+        return $staff->keys()
+            ->filter(fn ($zoneId) => $zoneId !== null)
+            ->map(fn ($zoneId) => [
+                'zone_id' => $zoneId,
+                'zone' => $zones->get($zoneId)?->short ?? $zones->get($zoneId)?->name ?? $zoneId,
+                'staff' => (int) $staff->get($zoneId),
+                'days' => collect($absent->get($zoneId, []))
+                    ->map(fn ($r) => ['date' => substr((string) $r->the_date, 0, 10), 'absent' => (int) $r->absent])
+                    ->sortBy('date')
+                    ->values()
+                    ->all(),
+            ])
+            ->sortBy('zone')
+            ->values()
+            ->all();
+    }
 }

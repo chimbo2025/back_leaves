@@ -330,6 +330,21 @@ class ReportController extends Controller
         return response()->json(['data' => app(ReportService::class)->bottleneck(null, $request->user())]);
     }
 
+    public function approverQueue(Request $request): JsonResponse
+    {
+        return response()->json(['data' => app(ReportService::class)->approverQueue($request->user())]);
+    }
+
+    public function zoneCoverage(Request $request): JsonResponse
+    {
+        $request->validate([
+            'from' => 'required|date_format:Y-m-d',
+            'to' => 'required|date_format:Y-m-d|after_or_equal:from',
+        ]);
+
+        return response()->json(['data' => app(ReportService::class)->zoneCoverage($request->input('from'), $request->input('to'), $request->user())]);
+    }
+
     public function upcoming(Request $request): JsonResponse
     {
         [$from, $to] = $this->range($request);
