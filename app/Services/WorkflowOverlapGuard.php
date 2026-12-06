@@ -207,15 +207,18 @@ class WorkflowOverlapGuard
     }
 
     /**
-     * Zone / placement-set overlap.
+     * Do two scopes tie for some employee?
      *
-     * - Both office-wide (no placements): yes.
-     * - Office-wide vs zone/placement set: yes (the office rule also reaches them),
-     *   unless every placement sits in an incompatible zone.
-     * - Two different zones with no placements: no.
-     * - Two placement sets: yes when any member of one is an ancestor,
-     *   descendant or self of any member of the other, which is how a division
-     *   or unit row is covered by its parent chain.
+     * The resolver prefers the most specific definition (unit, then division,
+     * then the employee's own department, then ancestor departments - nearer
+     * first - then zone, then office-wide) and a zone-narrowed definition beats
+     * the same scope without a zone. A definition on a department therefore
+     * does not clash with one on a division or unit inside it: the inner one
+     * simply wins for its own staff. Two definitions are ambiguous only when
+     * they are equally specific, which means:
+     *
+     *   - both are office-wide, or both name the same placement, and
+     *   - they carry the same zone (or both none).
      *
      * @param  list<string>|null  $aDepts
      * @param  list<string>|null  $bDepts
@@ -225,51 +228,15 @@ class WorkflowOverlapGuard
         $aDepts = array_values(array_unique(array_filter((array) $aDepts)));
         $bDepts = array_values(array_unique(array_filter((array) $bDepts)));
 
+        if ($aZone !== $bZone) {
+            return false;
+        }
+
         if ($aDepts === [] && $bDepts === []) {
-            return $this->zonesCompatible($aZone, $bZone);
+            return true;
         }
 
-        if ($aDepts === []) {
-            return $this->zoneOrAnyPlacementCompatible($aZone, $bZone, $bDepts);
-        }
-
-        if ($bDepts === []) {
-            return $this->zoneOrAnyPlacementCompatible($bZone, $aZone, $aDepts);
-        }
-
-        foreach ($aDepts as $a) {
-            foreach ($bDepts as $b) {
-                if ($this->placementContains($a, $b) || $this->placementContains($b, $a)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * A zone/office-wide rule against a placement set: compatible when the
-     * other zone matches, or (when that side carries no zone) when at least
-     * one placement node sits in a compatible zone.
-     *
-     * @param  list<string>  $depts
-     */
-    private function zoneOrAnyPlacementCompatible(?string $zone, ?string $otherZone, array $depts): bool
-    {
-        if ($otherZone !== null) {
-            return $this->zonesCompatible($zone, $otherZone);
-        }
-
-        foreach ($depts as $deptId) {
-            $deptZone = Department::find($deptId)?->zone_id;
-
-            if ($this->zonesCompatible($zone, $deptZone)) {
-                return true;
-            }
-        }
-
-        return false;
+        return array_intersect($aDepts, $bDepts) !== [];
     }
 
     public function effectiveOverlap(?string $aFrom, ?string $aTo, ?string $bFrom, ?string $bTo): bool
@@ -279,29 +246,5 @@ class WorkflowOverlapGuard
 
         return strcmp($fromA, $bTo ?: '9999-12-31') <= 0
             && strcmp($fromB, $aTo ?: '9999-12-31') <= 0;
-    }
-
-    private function zonesCompatible(?string $a, ?string $b): bool
-    {
-        return $a === null || $b === null || $a === $b;
-    }
-
-    private function placementContains(string $ancestorId, string $descendantId): bool
-    {
-        $current = Department::find($descendantId);
-        $seen = [];
-
-        while ($current !== null) {
-            if ($current->id === $ancestorId) {
-                return true;
-            }
-            if (in_array($current->id, $seen, true)) {
-                break;
-            }
-            $seen[] = $current->id;
-            $current = $current->parent;
-        }
-
-        return false;
     }
 }

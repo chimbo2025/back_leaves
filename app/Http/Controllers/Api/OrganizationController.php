@@ -393,7 +393,8 @@ class OrganizationController extends Controller
         $roles = ApprovalRole::where('is_active', true)
             ->orderBy('is_system_protected', 'desc')
             ->orderBy('name')
-            ->get();
+            ->get()
+            ->each(fn (ApprovalRole $role) => $role->setAttribute('source', 'catalog'));
 
         // Also include roles created in Admin settings (roles table) that
         // don't already have a matching approval_roles entry, so every role
@@ -416,7 +417,7 @@ class OrganizationController extends Controller
                 'is_active' => true,
                 'is_system_protected' => false,
             ]);
-        })->values();
+        })->each(fn (ApprovalRole $role) => $role->setAttribute('source', 'admin_role'))->values();
 
         $merged = $roles->concat($extra)->sortByDesc('is_system_protected')->sortBy('name')->values();
 

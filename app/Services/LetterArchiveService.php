@@ -126,6 +126,7 @@ class LetterArchiveService
                 'role_label' => $a->step?->approvalRole?->name ?? $a->assigned_role_id,
                 'assignee_id' => $a->assigned_employee_id,
                 'assignee_name' => $a->assignee?->full_name,
+                'assignee_title' => $a->assignee?->position?->title,
                 'status' => $a->status,
                 'decision' => $decisions->get($a->id)?->decision,
                 'decided_at' => $a->decided_at?->toDateString(),

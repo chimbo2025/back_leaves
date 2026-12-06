@@ -65,7 +65,7 @@ class RequestController extends Controller
             'leaveType',
             'policy',
             'currentOwner',
-            'assignments.assignee',
+            'assignments.assignee.position',
             'assignments.step.approvalRole',
         ]);
 
@@ -713,7 +713,7 @@ class RequestController extends Controller
 
     protected function resource(LeaveRequest $request): array
     {
-        $assignments = $request->assignments()->with(['assignee', 'step.approvalRole'])->get();
+        $assignments = $request->assignments()->with(['assignee.position', 'step.approvalRole'])->get();
 
         // Latest decision per assignment so the chain UI can show why the
         // previous approver approved / returned / rejected. One query, grouped.
@@ -753,6 +753,8 @@ class RequestController extends Controller
                     'assignee_id' => $a->assigned_employee_id,
                     'assignee_name' => $a->assignee?->full_name,
                     'assignee_initials' => $a->assignee?->avatar_initials,
+                    // The approver's job title, which employees see instead of the workflow role.
+                    'assignee_title' => $a->assignee?->position?->title,
                     'via' => $a->delegated_from_employee_id !== null ? 'delegation' : 'standing',
                     'delegated_from_id' => $a->delegated_from_employee_id,
                     'status' => $a->status,

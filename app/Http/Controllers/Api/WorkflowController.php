@@ -600,6 +600,7 @@ class WorkflowController extends Controller
                     'assignee_id' => $e['assignee_id'] ?? null,
                     'assignee_name' => $e['assignee_name'] ?? null,
                     'assignee_initials' => $e['assignee_initials'] ?? null,
+                    'assignee_title' => $e['assignee_title'] ?? null,
                     'via' => $e['via'] ?? null,
                 ])->values(),
                 'conflict' => $def === null,

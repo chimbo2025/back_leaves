@@ -197,7 +197,7 @@ it('blocks an overlapping multi-scope candidate at save time and names the winne
     ], ['Authorization' => "Bearer {$admin}"])->assertStatus(201);
 });
 
-it('blocks a multi candidate that contains an ancestor of an existing placement', function () {
+it('allows a candidate on an ancestor department of an existing placement', function () {
     $admin = apiLogin('u1');
     msdRetire('lt5');
 
@@ -208,11 +208,20 @@ it('blocks a multi candidate that contains an ancestor of an existing placement'
         'steps' => [['role_required' => 'HR', 'sla_days' => 2]],
     ], ['Authorization' => "Bearer {$admin}"])->assertStatus(201);
 
-    // d1 contains d6 (d6.parent_department_id = d1) → must 422.
+    // d1 contains d6 (d6.parent_department_id = d1). The d6 chain is more
+    // specific for its own staff, so the two are not ambiguous.
     $this->postJson('/api/workflows', [
         'workflow_title' => 'Ancestor candidate',
         'leave_type_id' => 'lt5',
         'department_ids' => ['d1', 'd3'],
+        'steps' => [['role_required' => 'HR', 'sla_days' => 2]],
+    ], ['Authorization' => "Bearer {$admin}"])->assertStatus(201);
+
+    // …but the very same placement still is.
+    $this->postJson('/api/workflows', [
+        'workflow_title' => 'Same placement',
+        'leave_type_id' => 'lt5',
+        'department_ids' => ['d6'],
         'steps' => [['role_required' => 'HR', 'sla_days' => 2]],
     ], ['Authorization' => "Bearer {$admin}"])->assertStatus(422);
 });

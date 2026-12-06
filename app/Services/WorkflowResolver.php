@@ -690,6 +690,7 @@ class WorkflowResolver
                     'assignee_id' => $assigneeId,
                     'assignee_name' => $assigneeName,
                     'assignee_initials' => $assignee?->avatar_initials,
+                    'assignee_title' => $assignee?->position?->title,
                     'sla_days' => $slaDays,
                     'due_at' => Carbon::parse($request->submitted_at ?? now())
                         ->addDays($slaDays)
@@ -845,6 +846,7 @@ class WorkflowResolver
                 'assignee_id' => $assignee->id,
                 'assignee_name' => $assignee->full_name,
                 'assignee_initials' => $assignee->avatar_initials,
+                'assignee_title' => $assignee->position?->title,
                 'via' => $entry['via'],
                 'selected_approver_id' => $entry['selected_approver_id'] ?? $finalStep->approver_employee_id,
                 'delegated_from_id' => $entry['delegated_from_id'] ?? null,
@@ -872,6 +874,7 @@ class WorkflowResolver
             'assignee_id' => $finalHolder->id,
             'assignee_name' => $finalHolder->full_name,
             'assignee_initials' => $finalHolder->avatar_initials,
+            'assignee_title' => $finalHolder->position?->title,
             'via' => 'standing',
             'sla_days' => $slaDays,
             'due_at' => $dueAt,
@@ -985,8 +988,10 @@ class WorkflowResolver
                     $scopeScore = max($scopeScore, 300);
                 } elseif ($id === $employee->department_id) {
                     $scopeScore = max($scopeScore, 200);
-                } elseif (in_array($id, $deptChain, true)) {
-                    $scopeScore = max($scopeScore, 100);
+                } elseif (($distance = array_search($id, $deptChain, true)) !== false) {
+                    // An ancestor department: the nearer one is more specific,
+                    // so two nested ancestors never tie.
+                    $scopeScore = max($scopeScore, max(60, 200 - 20 * (int) $distance));
                 }
             }
         }
