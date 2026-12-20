@@ -11,7 +11,7 @@ class Role extends Model
 
     public $incrementing = false;
 
-    protected $fillable = ['id', 'name', 'description', 'approval_tier', 'is_final_authority', 'is_system', 'active'];
+    protected $fillable = ['id', 'name', 'description', 'approval_tier', 'visibility_scope', 'is_final_authority', 'is_system', 'active'];
 
     protected function casts(): array
     {

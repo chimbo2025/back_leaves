@@ -19,6 +19,7 @@ class StoreRoleRequest extends FormRequest
             'name' => ['required', 'string', 'max:120', Rule::unique('roles', 'name')],
             'description' => ['sometimes', 'nullable', 'string', 'max:255'],
             'approval_tier' => ['sometimes', 'nullable', 'integer'],
+            'visibility_scope' => ['sometimes', 'nullable', 'in:department,division,unit'],
             'is_final_authority' => ['sometimes', 'boolean'],
             'permissions' => ['sometimes', 'array'],
             'permissions.*' => ['string', Rule::exists('permissions', 'code')],

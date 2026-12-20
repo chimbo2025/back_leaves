@@ -50,6 +50,7 @@ class LeaveApprovalSignatureService
                 'signature_type' => $meta['signature_type'] ?? ApprovalSignature::TYPE_DIGITAL,
                 'signature_value' => $meta['signature_value'] ?? null,
                 'signature_image_path' => $this->storeSignatureImage($request->id, $meta['signature_image'] ?? null),
+                'signature_image_data' => $this->validImageDataUrl($meta['signature_image'] ?? null),
                 'signature_hash' => $hash,
                 'signed_at' => $action->acted_at ?? now(),
                 'ip_address' => $meta['ip'] ?? null,
@@ -125,6 +126,20 @@ class LeaveApprovalSignatureService
      * cryptographic hash alone, and the letter falls back to a blank
      * signature rule. An image problem must never block an approval.
      */
+    /** The ceremony image when it is a sane PNG/JPEG data URL, else null. */
+    public function validImageDataUrl(?string $dataUrl): ?string
+    {
+        if (! is_string($dataUrl) || strlen($dataUrl) > 4_200_000) {
+            return null;
+        }
+        if (! preg_match('#^data:image/(png|jpe?g);base64,([A-Za-z0-9+/=\r\n]+)$#', $dataUrl, $m)) {
+            return null;
+        }
+        $binary = base64_decode($m[2], true);
+
+        return $binary === false || $binary === '' || strlen($binary) > 3_000_000 ? null : $dataUrl;
+    }
+
     public function storeSignatureImage(int $requestId, ?string $dataUrl): ?string
     {
         if (! is_string($dataUrl) || $dataUrl === '') {
@@ -188,6 +203,11 @@ class LeaveApprovalSignatureService
      */
     public function imageDataUrl(ApprovalSignature $signature): ?string
     {
+        // The database copy survives redeploys and multiple instances.
+        if (is_string($signature->signature_image_data) && $signature->signature_image_data !== '') {
+            return $signature->signature_image_data;
+        }
+
         $path = $signature->signature_image_path;
 
         if (! is_string($path) || ! preg_match('#^signatures/\d+/[A-Za-z0-9.\-_]{1,64}\.(png|jpg)$#', $path)) {

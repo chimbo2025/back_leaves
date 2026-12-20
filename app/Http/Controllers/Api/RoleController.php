@@ -90,6 +90,7 @@ class RoleController extends Controller
             'name' => $form->input('name'),
             'description' => $form->input('description'),
             'approval_tier' => $form->input('approval_tier'),
+            'visibility_scope' => $form->input('visibility_scope'),
             'is_final_authority' => false,
             'is_system' => false,
             'active' => true,

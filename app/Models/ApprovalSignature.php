@@ -47,6 +47,7 @@ class ApprovalSignature extends Model
         'signature_type',
         'signature_value',
         'signature_image_path',
+        'signature_image_data',
         'signature_hash',
         'signed_at',
         'ip_address',

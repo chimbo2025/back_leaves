@@ -65,6 +65,12 @@ class AccessScopeService
         $zoneIds = $grants->pluck('scope_zone_id')->filter()->unique()->values()->all();
         $deptIds = $grants->pluck('department_id')->filter()->unique()->values()->all();
 
+        // Heads see the leave requests of their own department / division /
+        // unit through the role they hold, without a separate appointment.
+        if ($module === self::REQUESTS) {
+            $deptIds = array_values(array_unique([...$deptIds, ...$this->placementScopeIds($employee)]));
+        }
+
         if ($zoneIds === [] && $deptIds === []) {
             return AccessScope::ownRecords();
         }
@@ -74,6 +80,72 @@ class AccessScopeService
             allowedZoneIds: $zoneIds,
             allowedDepartmentIds: $deptIds,
         );
+    }
+
+    /**
+     * Department / division / unit ids an employee may read through the
+     * visibility scope of a role they hold: the placement named by the scope
+     * plus every division and unit beneath it.
+     *
+     * @return array<int,string>
+     */
+    protected function placementScopeIds(Employee $employee): array
+    {
+        $scopes = EmployeeRole::query()
+            ->where('employee_roles.employee_id', $employee->id)
+            ->where('employee_roles.active', true)
+            ->where(fn ($q) => $q->whereNull('employee_roles.effective_from')->orWhereDate('employee_roles.effective_from', '<=', now()->toDateString()))
+            ->where(fn ($q) => $q->whereNull('employee_roles.effective_to')->orWhereDate('employee_roles.effective_to', '>=', now()->toDateString()))
+            ->join('roles', 'roles.id', '=', 'employee_roles.role_id')
+            ->where('roles.active', true)
+            ->whereNotNull('roles.visibility_scope')
+            ->pluck('roles.visibility_scope')
+            ->unique();
+
+        $roots = [];
+        foreach ($scopes as $scope) {
+            $root = match ($scope) {
+                'unit' => $employee->unit_id,
+                'division' => $employee->division_id,
+                default => $employee->department_id ?? $this->topOf($employee->division_id ?? $employee->unit_id),
+            };
+            if ($root !== null) {
+                $roots[] = (string) $root;
+            }
+        }
+
+        if ($roots === []) {
+            return [];
+        }
+
+        // Everything beneath those placements (divisions and units under a department).
+        $ids = $roots;
+        $frontier = $roots;
+        for ($depth = 0; $depth < 6 && $frontier !== []; $depth++) {
+            $frontier = \App\Models\Department::whereIn('parent_department_id', $frontier)
+                ->pluck('id')
+                ->map(fn ($id) => (string) $id)
+                ->diff($ids)
+                ->values()
+                ->all();
+            $ids = [...$ids, ...$frontier];
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /** The department a division or unit sits under (walking up the tree). */
+    protected function topOf(?string $placementId): ?string
+    {
+        $current = $placementId ? \App\Models\Department::find($placementId) : null;
+        for ($i = 0; $current && $i < 6; $i++) {
+            if ($current->parent_department_id === null) {
+                return (string) $current->id;
+            }
+            $current = \App\Models\Department::find($current->parent_department_id);
+        }
+
+        return null;
     }
 
     /** Explicit central-permission check; the only route to org-wide data. */

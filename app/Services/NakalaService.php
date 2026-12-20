@@ -22,11 +22,12 @@ use Illuminate\Support\Collection;
  *
  *   requester is a Director      → Deputy DPP, then the DPP
  *   requester works in a zone    → the zone's Prosecutor (Mwendesha Mashtaka) in charge
+ *                                  of THAT zone, then the Deputy DPP
  *   requester works in HQ        → the Director heading their department
  *                                  (taken from the approval chain), then Deputy DPP
  *
  * The requester is never listed on their own letter. The accounting officer is
- * appended by the letter itself when the leave is paid.
+ * never a recipient.
  */
 class NakalaService
 {
@@ -61,12 +62,9 @@ class NakalaService
         if ($this->isDirector($employee)) {
             $list = $deputy()->concat($this->holders(['FINAL_AUTHORITY'], ['final_authority'], 'DPP'));
         } elseif ($employee->zone && ! $employee->zone->is_hq) {
-            $list = $others($this->zoneProsecutors($request, $employee));
-            // The zone's Prosecutor asking for their own leave, or a zone with
-            // nobody appointed: never print an empty copy list.
-            if ($list->isEmpty()) {
-                $list = $deputy();
-            }
+            // The Deputy DPP always follows the zone's own head, so the list is
+            // never empty even when the zone has nobody appointed.
+            $list = $others($this->zoneProsecutors($request, $employee))->concat($deputy());
         } else {
             $list = $this->directors($request, $employee)->concat($deputy());
         }

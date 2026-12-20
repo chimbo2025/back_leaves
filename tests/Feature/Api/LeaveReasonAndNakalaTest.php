@@ -136,18 +136,26 @@ function grantProsecutor(string ...$employeeIds): void
 it('sends a zone staff member\'s NAKALA to the zone head when no Prosecutor role is granted', function () {
     $id = makeRequest('u8'); // e8 — Unguja North (z2), zone head e4
 
-    expect(nakalaIds($id, 'u8'))->toBe(['e4']);
+    expect(nakalaIds($id, 'u8'))->toBe(['e4', 'e2']);
 });
 
-it('sends a zone staff member\'s NAKALA to the zone\'s only Prosecutor, without the Deputy DPP', function () {
+it('sends a zone staff member\'s NAKALA to their own zone\'s Prosecutor and the Deputy DPP, never another zone\'s', function () {
     grantProsecutor('e4', 'e9'); // e9 prosecutes in another zone (z4)
 
-    expect(nakalaIds(makeRequest('u8'), 'u8'))->toBe(['e4']);
+    expect(nakalaIds(makeRequest('u8'), 'u8'))->toBe(['e4', 'e2']);
+});
+
+it('never lists the accounting officer on the NAKALA', function () {
+    $id = makeRequest('u8');
+    $roles = collect(test()->getJson("/api/requests/{$id}/nakala", reasonAuth('u8'))->assertOk()->json('data'))
+        ->pluck('role')->all();
+
+    expect($roles)->not->toContain('Accounting');
 });
 
 it('prefers the Prosecutor who heads the zone when several prosecute there', function () {
     grantProsecutor('e4', 'e8');
     Employee::whereKey('e12')->update(['zone_id' => 'z2']);
 
-    expect(nakalaIds(makeRequest('u12'), 'u12'))->toBe(['e4']);
+    expect(nakalaIds(makeRequest('u12'), 'u12'))->toBe(['e4', 'e2']);
 });
