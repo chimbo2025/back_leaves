@@ -168,7 +168,7 @@ class ReportController extends Controller
 
         $data = $request->validate([
             'report_type' => ['required', 'string', 'in:'.implode(',', ReportExport::TYPES)],
-            'format' => ['required', 'string', 'in:csv,pdf'],
+            'format' => ['required', 'string', 'in:csv,pdf,xlsx'],
             'filters' => ['nullable', 'array'],
         ]);
 

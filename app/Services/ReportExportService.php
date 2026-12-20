@@ -2,9 +2,14 @@
 
 namespace App\Services;
 
+use App\Models\Department;
 use App\Models\Employee;
+use App\Models\LeaveType;
 use App\Models\ReportExport;
 use App\Models\User;
+use App\Models\Zone;
+use App\Support\SimpleXlsx;
+use Carbon\Carbon;
 use Dompdf\Dompdf;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
@@ -144,8 +149,12 @@ class ReportExportService
         return [
             'disk' => $export->file_disk,
             'path' => $export->file_path,
-            'name' => basename($export->file_path),
-            'mime' => $export->format === ReportExport::FORMAT_PDF ? 'application/pdf' : 'text/csv',
+            'name' => $this->downloadName($export),
+            'mime' => match ($export->format) {
+                ReportExport::FORMAT_PDF => 'application/pdf',
+                ReportExport::FORMAT_XLSX => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                default => 'text/csv; charset=UTF-8',
+            },
         ];
     }
 
@@ -209,6 +218,14 @@ class ReportExportService
     // Internal
     // ============================================================
 
+    /** Relations each dataset needs so names (department, zone) can be printed. */
+    protected const EAGER = [
+        ReportExport::TYPE_LEAVE_REQUESTS => ['employee.department', 'employee.zone'],
+        ReportExport::TYPE_EMPLOYEE_HISTORY => ['employee.department', 'employee.zone'],
+        ReportExport::TYPE_LEAVE_PLANS => ['employee.department', 'employee.zone'],
+        ReportExport::TYPE_PAYMENTS => ['employee.department'],
+    ];
+
     protected function fetchData(ReportExport $export): array
     {
         $user = User::whereHas('employee', fn ($q) => $q->where('id', $export->requested_by))->firstOrFail();
@@ -216,139 +233,241 @@ class ReportExportService
 
         $filters = app(ReportFilterService::class)->normalise($export->report_type, $filters);
 
-        return match ($export->report_type) {
-            ReportExport::TYPE_LEAVE_REQUESTS => $this->queries->leaveRequests($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_EMPLOYEE_HISTORY => $this->queries->employeeHistory($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_LEAVE_PLANS => $this->queries->leavePlans($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_WAIVERS => $this->queries->waivers($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_RETURNS => $this->queries->returns($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_BALANCE => $this->queries->getBalanceData($user, $filters),
-            ReportExport::TYPE_PAYMENTS => $this->queries->payments($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_POLICIES => $this->queries->policies($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_APPROVAL_PERFORMANCE => $this->queries->approvalPerformance($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_DOCUMENTS => $this->queries->documents($user, $filters)->get()->toArray(),
-            ReportExport::TYPE_AUDIT => $this->queries->audit($user, $filters)->get()->toArray(),
+        if ($export->report_type === ReportExport::TYPE_BALANCE) {
+            return $this->queries->getBalanceData($user, $filters);
+        }
+
+        $builder = match ($export->report_type) {
+            ReportExport::TYPE_LEAVE_REQUESTS => $this->queries->leaveRequests($user, $filters),
+            ReportExport::TYPE_EMPLOYEE_HISTORY => $this->queries->employeeHistory($user, $filters),
+            ReportExport::TYPE_LEAVE_PLANS => $this->queries->leavePlans($user, $filters),
+            ReportExport::TYPE_WAIVERS => $this->queries->waivers($user, $filters),
+            ReportExport::TYPE_RETURNS => $this->queries->returns($user, $filters),
+            ReportExport::TYPE_PAYMENTS => $this->queries->payments($user, $filters),
+            ReportExport::TYPE_POLICIES => $this->queries->policies($user, $filters),
+            ReportExport::TYPE_APPROVAL_PERFORMANCE => $this->queries->approvalPerformance($user, $filters),
+            ReportExport::TYPE_DOCUMENTS => $this->queries->documents($user, $filters),
+            ReportExport::TYPE_AUDIT => $this->queries->audit($user, $filters),
             default => throw ValidationException::withMessages([
                 'report_type' => "Unknown report type: {$export->report_type}",
             ]),
         };
+
+        if (isset(self::EAGER[$export->report_type])) {
+            $builder->with(self::EAGER[$export->report_type]);
+        }
+
+        return $builder->get()->toArray();
     }
 
     protected function writeFile(ReportExport $export, array $data): string
     {
-        if ($data === []) {
-            $data = [[]];
-        }
+        $table = app(ReportExportLayout::class)->build($export->report_type, $data);
+        $meta = $this->meta($export, $table['title'], count($table['rows']));
 
         $fileName = "exports/{$export->report_type}_{$export->id}.{$export->format}";
-        $content = $export->format === ReportExport::FORMAT_CSV
-            ? $this->toCsv($data)
-            : $this->toPdf($export->report_type, $data);
+        $content = match ($export->format) {
+            ReportExport::FORMAT_CSV => $this->toCsv($table),
+            ReportExport::FORMAT_XLSX => SimpleXlsx::build(
+                $table['title'],
+                $this->metaLines($meta),
+                $table['columns'],
+                $table['rows'],
+                $table['totals'],
+            ),
+            default => $this->toPdf($table, $meta),
+        };
 
         Storage::disk('local')->put($fileName, $content);
 
         return $fileName;
     }
 
-    protected function toCsv(array $data): string
+    /**
+     * Context printed on the PDF and the Excel sheet: period, filters in words,
+     * who generated it and when.
+     *
+     * @return array{title:string,period:string,filters:string,by:string,at:string,rows:int}
+     */
+    protected function meta(ReportExport $export, string $title, int $rows): array
     {
-        if ($data === [] || $data === [[]]) {
-            return '';
-        }
+        $f = $export->filters_json ?? [];
+        $day = fn ($d) => $d ? Carbon::parse($d)->format('d M Y') : null;
+        $from = $day($f['date_from'] ?? null);
+        $to = $day($f['date_to'] ?? null);
 
-        $headers = array_keys($data[0]);
-        $rows = [];
+        $parts = array_filter([
+            ! empty($f['zone_id']) ? 'Zone: '.(Zone::find($f['zone_id'])?->name ?? $f['zone_id']) : null,
+            ! empty($f['department_id']) ? 'Department: '.(Department::find($f['department_id'])?->name ?? $f['department_id']) : null,
+            ! empty($f['leave_type_id']) ? 'Leave type: '.(LeaveType::find($f['leave_type_id'])?->name ?? $f['leave_type_id']) : null,
+            ! empty($f['employee_id']) ? 'Employee: '.(Employee::find($f['employee_id'])?->full_name ?? $f['employee_id']) : null,
+            ! empty($f['status']) ? 'Status: '.ucfirst(str_replace('_', ' ', (string) $f['status'])) : null,
+        ]);
 
-        $rows[] = implode(',', array_map(fn ($h) => '"'.str_replace('"', '""', $h).'"', $headers));
-
-        foreach ($data as $row) {
-            $rows[] = implode(',', array_map(function ($v) {
-                if (is_null($v)) {
-                    return '';
-                }
-                // Relation payloads arrive as nested arrays (employee,
-                // leaveType, …); encode rather than crash on (string) cast.
-                $v = is_array($v) ? json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : (string) $v;
-
-                return '"'.str_replace('"', '""', $v).'"';
-            }, array_values($row)));
-        }
-
-        return implode("\n", $rows);
+        return [
+            'title' => $title,
+            'period' => $from || $to ? ($from ?? 'start').' → '.($to ?? 'latest') : 'All dates',
+            'filters' => $parts === [] ? 'No other filters' : implode(' · ', $parts),
+            'by' => Employee::find($export->requested_by)?->full_name ?? '',
+            'at' => now()->format('d M Y H:i'),
+            'rows' => $rows,
+        ];
     }
 
-    protected function toPdf(string $reportType, array $data): string
+    /** @return array<int,string> */
+    protected function metaLines(array $meta): array
+    {
+        return [
+            'Office of the Director of Public Prosecutions — Zanzibar',
+            'Period: '.$meta['period'].' · '.$meta['filters'],
+            'Generated '.$meta['at'].($meta['by'] !== '' ? ' by '.$meta['by'] : '').' · '.$meta['rows'].' row'.($meta['rows'] === 1 ? '' : 's'),
+        ];
+    }
+
+    /** Excel-friendly CSV: UTF-8 with a byte-order mark, readable headings, formula-safe cells. */
+    protected function toCsv(array $table): string
+    {
+        $quote = fn (string $v) => '"'.str_replace('"', '""', $v).'"';
+
+        $lines = [implode(',', array_map(fn ($c) => $quote($c['label']), $table['columns']))];
+        foreach ($table['rows'] as $row) {
+            $cells = [];
+            foreach ($table['columns'] as $i => $col) {
+                $v = $row[$i] ?? null;
+                if ($v === null || $v === '') {
+                    $cells[] = '';
+                } elseif (in_array($col['type'], ['number', 'money'], true) && is_numeric($v)) {
+                    $cells[] = (string) $v;
+                } else {
+                    $cells[] = $quote(SimpleXlsx::safe((string) $v));
+                }
+            }
+            $lines[] = implode(',', $cells);
+        }
+
+        return "\xEF\xBB\xBF".implode("\r\n", $lines)."\r\n";
+    }
+
+    protected function toPdf(array $table, array $meta): string
     {
         if (! class_exists(Dompdf::class)) {
             throw new \RuntimeException('PDF export requires the dompdf library.');
         }
 
         $pdf = new Dompdf(['defaultFont' => 'DejaVu Sans', 'isRemoteEnabled' => false]);
-        $pdf->loadHtml($this->reportHtml($reportType, $data));
+        $pdf->loadHtml($this->reportHtml($table, $meta));
         $pdf->setPaper('A4', 'landscape');
         $pdf->render();
+
+        // Page numbers and the confidentiality line on every page.
+        $canvas = $pdf->getCanvas();
+        $font = $pdf->getFontMetrics()->getFont('DejaVu Sans');
+        $w = $canvas->get_width();
+        $h = $canvas->get_height();
+        $grey = [0.29, 0.35, 0.4];
+        $canvas->page_text(34, $h - 26, 'DPP Zanzibar — Leave Management System · Confidential: contains staff leave records', $font, 7, $grey);
+        $canvas->page_text($w - 90, $h - 26, 'Page {PAGE_NUM} of {PAGE_COUNT}', $font, 7, $grey);
 
         return $pdf->output();
     }
 
-    /**
-     * Printable table of every row behind the report. Rows are the individual
-     * records, so the PDF can be checked against the CSV export one-to-one.
-     */
-    protected function reportHtml(string $reportType, array $data): string
+    /** A4 landscape report: letterhead, context block, table, totals. */
+    protected function reportHtml(array $table, array $meta): string
     {
         $esc = fn ($value) => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $rows = array_values(array_filter($data, fn ($row) => $row !== []));
-        $headers = $rows === [] ? [] : array_keys($rows[0]);
 
-        $head = implode('', array_map(fn ($h) => '<th>'.$esc(str_replace('_', ' ', (string) $h)).'</th>', $headers));
+        // JPEG, so the seal embeds even on servers without the GD extension.
+        $logoFile = resource_path('report-assets/smz.jpg');
+        $logo = is_file($logoFile) ? '<img class="seal" src="data:image/jpeg;base64,'.base64_encode((string) file_get_contents($logoFile)).'">' : '';
+
+        $weights = array_map(fn ($c) => $c['width'], $table['columns']);
+        $sum = max(1, array_sum($weights));
+        $cols = implode('', array_map(fn ($w) => '<col style="width:'.round($w / $sum * 100, 2).'%">', $weights));
+
+        $head = implode('', array_map(function ($c) use ($esc) {
+            $right = in_array($c['type'], ['number', 'money'], true) ? ' class="r"' : '';
+
+            return '<th'.$right.'>'.$esc($c['label']).'</th>';
+        }, $table['columns']));
+
         $body = '';
-        foreach ($rows as $row) {
+        foreach ($table['rows'] as $row) {
             $cells = '';
-            foreach ($headers as $h) {
-                $value = $row[$h] ?? '';
-                $value = is_array($value) ? json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : $value;
-                $cells .= '<td>'.$esc($value).'</td>';
+            foreach ($table['columns'] as $i => $c) {
+                $right = in_array($c['type'], ['number', 'money'], true) ? ' class="r"' : '';
+                $cells .= '<td'.$right.'>'.$esc($this->pdfValue($c['type'], $row[$i] ?? null)).'</td>';
             }
             $body .= '<tr>'.$cells.'</tr>';
         }
         if ($body === '') {
-            $body = '<tr><td>No rows match these filters.</td></tr>';
+            $body = '<tr><td colspan="'.count($table['columns']).'" class="empty">No records match these filters.</td></tr>';
+        } elseif ($table['totals'] !== []) {
+            $cells = '';
+            foreach ($table['columns'] as $i => $c) {
+                if ($i === 0) {
+                    $cells .= '<td class="total">Total</td>';
+                } elseif (isset($table['totals'][$i])) {
+                    $cells .= '<td class="total r">'.$esc($this->pdfValue($c['type'], $table['totals'][$i])).'</td>';
+                } else {
+                    $cells .= '<td class="total"></td>';
+                }
+            }
+            $body .= '<tr>'.$cells.'</tr>';
         }
 
-        $title = $esc($this->reportTitle($reportType));
-        $generated = $esc(now()->format('Y-m-d H:i'));
-        $count = count($rows);
-
         return '<!doctype html><html><head><meta charset="utf-8"><style>'
-            .'@page{margin:18mm 12mm;} body{font-family:DejaVu Sans,sans-serif;font-size:8.5px;color:#14202B;}'
-            .'h1{font-size:15px;margin:0 0 4px;color:#0F5C54;} .meta{color:#4A5A66;margin-bottom:10px;}'
-            .'table{width:100%;border-collapse:collapse;} th{background:#EDF1F3;text-align:left;padding:4px;border:1px solid #AEBAC2;}'
-            .'td{padding:3px 4px;border:1px solid #C9D2D8;vertical-align:top;word-break:break-word;} tr{page-break-inside:avoid;}'
-            .'thead{display:table-header-group;}'
+            .'@page{margin:16mm 12mm 18mm;} body{font-family:DejaVu Sans,sans-serif;font-size:7.5px;color:#14202B;}'
+            .'.lh{text-align:center;margin-bottom:6px;} .seal{height:58px;margin-bottom:3px;}'
+            .'.gov{font-size:9.5px;font-weight:bold;letter-spacing:.06em;text-transform:uppercase;}'
+            .'.office{font-size:13px;font-weight:bold;letter-spacing:.04em;text-transform:uppercase;color:#0F5C54;margin-top:1px;}'
+            .'.contact{width:100%;margin-top:6px;font-size:7.5px;color:#4A5A66;border-collapse:collapse;} .contact td{padding:0;vertical-align:top;}'
+            .'.rule{border-top:2px solid #0F5C54;margin:6px 0 8px;}'
+            .'h1{font-size:14px;margin:0 0 4px;color:#14202B;} .meta{color:#4A5A66;margin-bottom:8px;line-height:1.55;font-size:8px;}'
+            .'table.data{width:100%;border-collapse:collapse;table-layout:fixed;}'
+            .'table.data th{background:#0F5C54;color:#fff;text-align:left;padding:4px;border:1px solid #0F5C54;font-size:7.5px;}'
+            .'table.data td{padding:3px 4px;border:1px solid #C9D2D8;vertical-align:top;word-wrap:break-word;} table.data tr:nth-child(even) td{background:#F5F8F9;}'
+            .'.r{text-align:right;} td.total{background:#EDF1F3 !important;font-weight:bold;} td.empty{padding:14px;text-align:center;color:#4A5A66;}'
+            .'tr{page-break-inside:avoid;} thead{display:table-header-group;}'
             .'</style></head><body>'
-            .'<h1>'.$title.'</h1>'
-            .'<div class="meta">Generated '.$generated.' · '.$count.' row'.($count === 1 ? '' : 's').'</div>'
-            .'<table><thead><tr>'.$head.'</tr></thead><tbody>'.$body.'</tbody></table>'
+            .'<div class="lh">'.$logo
+            .'<div class="gov">Serikali ya Mapinduzi ya Zanzibar</div>'
+            .'<div class="office">Afisi ya Mkurugenzi wa Mashtaka</div></div>'
+            .'<table class="contact"><tr><td>S.L.P 1327, MIEMBENI - ZANZIBAR<br>Barua Pepe: dppznz@dppznz.go.tz</td>'
+            .'<td style="text-align:right">Simu: +255-24-2233567<br>Nukushi: +255-24-2233564<br>Tovuti: www.dppznz.go.tz</td></tr></table>'
+            .'<div class="rule"></div>'
+            .'<h1>'.$esc($meta['title']).'</h1>'
+            .'<div class="meta"><b>Period:</b> '.$esc($meta['period']).' &nbsp;·&nbsp; '.$esc($meta['filters']).'<br>'
+            .'<b>Generated:</b> '.$esc($meta['at']).($meta['by'] !== '' ? ' by '.$esc($meta['by']) : '').' &nbsp;·&nbsp; '
+            .$meta['rows'].' row'.($meta['rows'] === 1 ? '' : 's').'</div>'
+            .'<table class="data"><colgroup>'.$cols.'</colgroup><thead><tr>'.$head.'</tr></thead><tbody>'.$body.'</tbody></table>'
             .'</body></html>';
     }
 
-    protected function reportTitle(string $reportType): string
+    protected function pdfValue(string $type, mixed $value): string
     {
-        return match ($reportType) {
-            ReportExport::TYPE_LEAVE_REQUESTS => 'Leave Requests Report',
-            ReportExport::TYPE_EMPLOYEE_HISTORY => 'Employee Leave History Report',
-            ReportExport::TYPE_LEAVE_PLANS => 'Leave Plans Report',
-            ReportExport::TYPE_WAIVERS => 'Waivers Report',
-            ReportExport::TYPE_RETURNS => 'Return & Late-Return Cases Report',
-            ReportExport::TYPE_BALANCE => 'Leave Balances Report',
-            ReportExport::TYPE_PAYMENTS => 'Payment Cases Report',
-            ReportExport::TYPE_POLICIES => 'Leave Policies Report',
-            ReportExport::TYPE_APPROVAL_PERFORMANCE => 'Approval Performance Report',
-            ReportExport::TYPE_DOCUMENTS => 'Official Documents Report',
-            ReportExport::TYPE_AUDIT => 'Audit History Report',
-            default => 'Report',
+        if ($value === null || $value === '') {
+            return '—';
+        }
+
+        return match ($type) {
+            'date' => Carbon::parse((string) $value)->format('d M Y'),
+            'datetime' => Carbon::parse((string) $value)->format('d M Y H:i'),
+            'number' => is_numeric($value) ? rtrim(rtrim(number_format((float) $value, 1, '.', ','), '0'), '.') : (string) $value,
+            'money' => is_numeric($value) ? number_format((float) $value, 0, '.', ',') : (string) $value,
+            default => (string) $value,
         };
+    }
+
+    /** e.g. leave-requests_2026-01-01_to_2026-12-31.xlsx */
+    protected function downloadName(ReportExport $export): string
+    {
+        $f = $export->filters_json ?? [];
+        $slug = str_replace('_', '-', $export->report_type);
+        $range = ! empty($f['date_from']) || ! empty($f['date_to'])
+            ? ($f['date_from'] ?? 'start').'_to_'.($f['date_to'] ?? 'latest')
+            : 'all-dates';
+
+        return "{$slug}_{$range}.{$export->format}";
     }
 
     protected function captureScope(Employee $requester): array

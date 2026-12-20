@@ -39,9 +39,12 @@ class ReportExport extends Model
 
     public const FORMAT_PDF = 'pdf';
 
+    public const FORMAT_XLSX = 'xlsx';
+
     public const FORMATS = [
         self::FORMAT_CSV,
         self::FORMAT_PDF,
+        self::FORMAT_XLSX,
     ];
 
     /** Report types supported. */

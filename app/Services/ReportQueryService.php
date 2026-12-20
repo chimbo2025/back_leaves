@@ -76,8 +76,13 @@ class ReportQueryService
     public function leaveRequests(User $user, array $filters = []): Builder
     {
         $query = LeaveRequest::query()
-            ->with(['employee', 'leaveType', 'policy'])
-            ->where('status', self::APPROVED);
+            ->with(['employee', 'leaveType', 'policy']);
+
+        // An explicit status filter wins; otherwise every request that was
+        // actually submitted (drafts never reached anyone) is reported.
+        if (empty($filters['status'])) {
+            $query->where('status', '!=', 'draft');
+        }
 
         $this->applyFilters($query, $filters);
         $this->restrictRequestQuery($query, $user);
@@ -90,11 +95,13 @@ class ReportQueryService
      */
     protected function applyFilters(Builder $query, array $filters): void
     {
+        // Same overlap rule as the Reports page: a leave counts when any of its
+        // days fall inside the range, so export rows match the page totals.
         if (! empty($filters['date_from'])) {
-            $query->where('start_date', '>=', $filters['date_from']);
+            $query->where('end_date', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('end_date', '<=', $filters['date_to']);
+            $query->where('start_date', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->where('employee_id', $filters['employee_id']);
@@ -154,7 +161,7 @@ class ReportQueryService
             $query->where('created_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('created_at', '<=', $filters['date_to']);
+            $query->whereDate('created_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->where('employee_id', $filters['employee_id']);
@@ -201,7 +208,7 @@ class ReportQueryService
             $query->where('created_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('created_at', '<=', $filters['date_to']);
+            $query->whereDate('created_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->where('employee_id', $filters['employee_id']);
@@ -255,7 +262,7 @@ class ReportQueryService
             $query->where('created_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('created_at', '<=', $filters['date_to']);
+            $query->whereDate('created_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->where('employee_id', $filters['employee_id']);
@@ -450,7 +457,7 @@ class ReportQueryService
             $query->where('created_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('created_at', '<=', $filters['date_to']);
+            $query->whereDate('created_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->where('employee_id', $filters['employee_id']);
@@ -528,7 +535,7 @@ class ReportQueryService
             $query->where('approval_actions.acted_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('approval_actions.acted_at', '<=', $filters['date_to']);
+            $query->whereDate('approval_actions.acted_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->where('employees.id', $filters['employee_id']);
@@ -587,7 +594,7 @@ class ReportQueryService
             $query->where('generated_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('generated_at', '<=', $filters['date_to']);
+            $query->whereDate('generated_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['employee_id'])) {
             $query->whereHas('leaveRequest', fn ($q) => $q->where('employee_id', $filters['employee_id']));
@@ -636,7 +643,7 @@ class ReportQueryService
             $query->where('created_at', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->where('created_at', '<=', $filters['date_to']);
+            $query->whereDate('created_at', '<=', $filters['date_to']);
         }
         if (! empty($filters['entity_type'])) {
             $query->where('entity_type', $filters['entity_type']);
